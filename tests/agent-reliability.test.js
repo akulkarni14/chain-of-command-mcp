@@ -61,12 +61,34 @@ test('invalid schema is corrected once with all attempts charged', async () => {
   assert.equal(result.events.filter(e => e.stage === 'model_retry').length, 1);
 });
 
-test('retries cannot exceed global budget or retry ceiling', async () => {
-  for (const limits of [{ maxCalls: 1 }, { maxModelRetries: 0 }]) {
-    const result = await runTask({ ...demoInput, limits }, { complete: async () => ({ value: {} }) });
-    assert.equal(result.usage.calls, 1);
-    assert.notEqual(result.status, 'completed');
-  }
+test('retries cannot exceed global budget or transient retry ceiling', async () => {
+  const budgeted = await runTask({ ...demoInput, limits: { maxCalls: 1 } }, { complete: async () => ({ value: {} }) });
+  assert.equal(budgeted.usage.calls, 1);
+  assert.notEqual(budgeted.status, 'completed');
+
+  let transientCalls = 0;
+  const noTransientRetries = await runTask({ ...demoInput, mode: 'baseline', limits: { maxModelRetries: 0 } }, { complete: async () => {
+    transientCalls++;
+    throw new ModelError('Provider unavailable', { retryable: true });
+  } });
+  assert.equal(transientCalls, 1);
+  assert.equal(noTransientRetries.status, 'failed');
+});
+
+test('one format fallback remains available when provider retries are disabled', async () => {
+  let attempts = 0;
+  const result = await runTask({ ...demoInput, mode: 'baseline', limits: { maxModelRetries: 0 } }, { complete: async request => {
+    attempts++;
+    if (attempts === 1) {
+      const error = new ModelError('Generated JSON did not match the schema', { format: true });
+      error.code = 'MODEL_INVALID_JSON';
+      throw error;
+    }
+    assert.ok(request.context.outputCorrection);
+    return { value: { answer: 'Recovered safely.', limitations: [] } };
+  } });
+  assert.equal(result.status, 'completed');
+  assert.equal(attempts, 2);
 });
 
 test('transient provider errors retry but authentication errors do not', async () => {

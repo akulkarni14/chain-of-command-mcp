@@ -75,7 +75,10 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       } catch (error) {
         emit('model_failed', { agent: stage, taskId, call: callId, durationMs: Date.now() - callStarted, ...errorDetails(error), error: error instanceof z.ZodError ? 'Response did not match the required schema' : error.message });
         const format = error instanceof z.ZodError || (error instanceof ModelError && error.format);
-        if (signal.aborted || retries >= limits.maxModelRetries || (!format && !(error instanceof ModelError && error.retryable))) throw error;
+        // One format correction is part of decoding a usable response, even when
+        // optional provider retries are disabled. It still consumes normal budgets.
+        const retryLimit = format ? Math.max(1, limits.maxModelRetries) : limits.maxModelRetries;
+        if (signal.aborted || retries >= retryLimit || (!format && !(error instanceof ModelError && error.retryable))) throw error;
         retries++;
         outputCorrection = format ? { instruction: 'Return a complete JSON object matching the required schema.', issues: error instanceof z.ZodError ? error.issues.map(i => ({ path: i.path, code: i.code })).slice(0, 20) : [] } : undefined;
         emit('model_retry', { agent: stage, taskId, call: callId, retry: retries, reason: format ? 'invalid_output' : 'transient_provider_error' });
