@@ -1,0 +1,13 @@
+node_modules
+.git
+.env
+.data
+dist
+results
+coverage
+*.pdf
+*.zip
+tests
+examples
+interface
+scripts

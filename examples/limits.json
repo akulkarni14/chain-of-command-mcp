@@ -1,0 +1,10 @@
+﻿{
+  "maxAgents": 4,
+  "maxCalls": 30,
+  "maxOutputTokens": 1500,
+  "maxTotalOutputTokens": 30000,
+  "timeoutMs": 120000,
+  "maxRepairRounds": 1,
+  "maxToolCalls": 8,
+  "maxToolRounds": 2
+}

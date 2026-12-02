@@ -1,0 +1,11 @@
+﻿{
+  "mcpServers": {
+    "chain-of-command": {
+      "command": "node",
+      "args": [
+        "--env-file=C:/path/to/chain-of-command/.env",
+        "C:/path/to/chain-of-command/src/server.js"
+      ]
+    }
+  }
+}

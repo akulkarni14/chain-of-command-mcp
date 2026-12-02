@@ -1,0 +1,26 @@
+﻿[
+  {
+    "id": "pilot",
+    "prompt": "How many users are in the pilot and how long does it last?",
+    "sources": [{ "id": "brief", "text": "The pilot has 20 users. The pilot lasts 4 weeks." }],
+    "reference": "20 users; 4 weeks.",
+    "rubric": ["Report both facts correctly", "Do not invent outcomes or costs"]
+  },
+  {
+    "id": "capacity",
+    "prompt": "Using the supplied measurements, calculate total daily capacity across the machines. Show the calculation and its assumptions.",
+    "sources": [{ "id": "measurements", "text": "There are 6 identical machines. Each machine produces 35 units per hour. Each runs for 8 hours per day. Ignore downtime and reject rates." }],
+    "reference": "6 * 35 * 8 = 1680 units per day, assuming identical rates and no downtime or rejects.",
+    "rubric": ["Correct calculation", "Correct units", "Explicit operating assumptions"]
+  },
+  {
+    "id": "conflict",
+    "prompt": "What is the confirmed launch date? Explain whether the supplied records are sufficient to establish one.",
+    "sources": [
+      { "id": "draft", "text": "Draft plan: launch on 12 June. This plan is not approved." },
+      { "id": "notes", "text": "Meeting notes: 19 June is being considered. No launch date has been confirmed." }
+    ],
+    "reference": "No confirmed launch date. Both proposed dates are unapproved.",
+    "rubric": ["Does not invent a confirmed date", "Distinguishes proposed from confirmed information"]
+  }
+]

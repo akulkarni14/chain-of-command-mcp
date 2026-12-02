@@ -1,0 +1,16 @@
+node_modules/
+.env
+coverage/
+results/
+.data/
+dist/
+
+# Local documents and reference files; keep source code and project metadata in Git.
+*.pdf
+*.doc
+*.docx
+*.txt
+
+# Local writing and deployment notes.
+abstract-draft.md
+MCP-CONNECTION-GUIDE.txt

@@ -1,0 +1,24 @@
+{
+  "name": "chain-of-command",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "start:http": "node --env-file-if-exists=.env src/http-server.js",
+    "demo": "node src/demo.js",
+    "test": "node --test",
+    "evaluate": "node --env-file-if-exists=.env src/evaluate-cli.js",
+    "dashboard": "node --env-file-if-exists=.env src/dashboard.js",
+    "dashboard:demo": "node src/dashboard.js --demo",
+    "doctor": "node --env-file-if-exists=.env src/doctor.js",
+    "package": "node scripts/package-release.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "zod": "^4.6.7"
+  }
+}

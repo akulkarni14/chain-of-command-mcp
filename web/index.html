@@ -1,0 +1,53 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Run AI teams, review their evidence, and inspect how answers are verified.">
+  <title>Chain of Command · Workspace</title>
+  <link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/" aria-label="Chain of Command home"><span class="brand-mark">C</span><span>Chain of<br>Command</span></a>
+    <div class="workspace-label">YOUR WORKSPACE</div>
+    <button id="new-task" class="nav-button active">＋ New task</button>
+    <div class="history-heading"><span>Recent runs</span><button id="refresh" class="quiet" aria-label="Refresh task history">Refresh</button></div>
+    <div id="history" class="history"><p class="muted">No runs yet.</p></div>
+    <div class="sidebar-footer"><span class="local-dot"></span> Local workspace<p>Your credentials stay on the server.</p></div>
+  </aside>
+  <main>
+    <header class="topbar"><div><span class="eyebrow">REASON. CHALLENGE. VERIFY.</span><h1>A team behind every answer.</h1></div><span id="connection" class="badge">Connecting</span></header>
+    <div id="notice" class="notice" role="status"></div>
+    <div id="error" class="error" role="alert" hidden></div>
+    <div class="layout">
+      <section class="panel composer" aria-labelledby="task-title">
+        <div class="section-title"><h2 id="task-title">Set the task</h2><span class="small-label">01 / BRIEF</span></div>
+        <p class="muted">Give the team a question and the material it can use to answer it.</p>
+        <form id="task-form">
+          <label for="prompt">What should the team work on?</label>
+          <textarea id="prompt" rows="5" required maxlength="30000" placeholder="Describe the question, constraints, and what a good answer should include…"></textarea>
+          <div class="label-row"><label>Source material</label><button id="add-source" type="button" class="quiet">＋ Add source</button></div>
+          <div id="sources"></div>
+          <p class="hint">Paste source text. The team checks quotations against this material.</p>
+          <label for="mode">Run with</label>
+          <select id="mode"><option value="team">Agent team · review and repair</option><option value="baseline">Single agent · baseline</option></select>
+          <details class="settings"><summary>Resource limits</summary><div class="settings-grid"><label for="max-agents">Specialists<input id="max-agents" type="number" min="1" max="12" value="4" required></label><label for="max-calls">Model calls<input id="max-calls" type="number" min="1" max="200" value="30" required></label></div></details>
+          <button id="submit" class="primary" type="submit">Run the team</button>
+        </form>
+      </section>
+      <section class="panel results" aria-labelledby="result-title">
+        <div class="section-title"><div><span class="small-label">02 / WORKSPACE</span><h2 id="result-title">From question to evidence</h2></div><span id="status" class="badge">Ready</span></div>
+        <div class="pipeline" aria-label="Workflow"><span>Plan</span><span>Work</span><span>Review</span><span>Repair</span><span>Audit</span></div>
+        <div class="stats"><div><strong id="calls">—</strong><span>Model calls</span></div><div><strong id="supported">—</strong><span>Supported claims</span></div><div><strong id="elapsed">—</strong><span>Elapsed</span></div></div>
+        <div class="tabbar" role="tablist" aria-label="Run details"><button id="tab-answer" role="tab" aria-selected="true" aria-controls="answer-panel" data-panel="answer-panel">Answer</button><button id="tab-evidence" role="tab" aria-selected="false" aria-controls="evidence-panel" data-panel="evidence-panel" tabindex="-1">Evidence</button><button id="tab-activity" role="tab" aria-selected="false" aria-controls="activity-panel" data-panel="activity-panel" tabindex="-1">Activity</button><button id="tab-record" role="tab" aria-selected="false" aria-controls="record-panel" data-panel="record-panel" tabindex="-1">Record</button></div>
+        <div id="answer-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-answer"><div id="answer" class="answer empty">A clearer answer starts with a good question.<small>Start a run to see the team's answer and what supports it.</small></div><ul id="limitations" class="limitations"></ul><section id="coverage-section" hidden><h3>Request coverage</h3><p class="hint">Reviewer assessment backed by accepted claims.</p><ul id="coverage"></ul></section></div>
+        <div id="evidence-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-evidence" hidden><div id="evidence" class="muted">Reviewed claims will appear here.</div></div>
+        <div id="activity-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-activity" hidden><ol id="activity" class="activity"></ol></div>
+        <div id="record-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-record" hidden><p class="muted">The complete record includes sources, review rounds, tool results and final audit decisions.</p><pre id="record">No run selected.</pre></div>
+        <div class="actions"><button id="cancel" class="secondary" hidden>Cancel run</button><button id="copy" class="secondary" disabled>Copy answer</button><button id="export" class="secondary" disabled>Export record</button><span id="action-status" role="status" class="hint"></span></div>
+      </section>
+    </div>
+    <footer>Confidence is a claim. Evidence is the check.<span>Chain of Command · v0.5</span></footer>
+  </main>
+</body>
+</html>
