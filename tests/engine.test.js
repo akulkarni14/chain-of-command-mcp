@@ -175,3 +175,37 @@ test('entirely uncited specialists are withheld before reviewer calls', async ()
   assert.ok(result.evidence.every(c=>c.status==='unresolved'));
   assert.ok(result.limitations.some(s=>s.includes('supplied no evidence')));
 });
+
+test('empty specialist findings stop before peer discussion or review', async () => {
+  const fixture = new DemoModel(); let calls = 0;
+  const result = await runTask({ ...demoInput, sources: [], limits: { maxMessageRounds: 2, maxRepairRounds: 0 } }, {
+    complete: async request => {
+      calls++;
+      const response = await fixture.complete(request);
+      if (request.stage === 'specialist') response.value = { ...response.value, claims: [], messages: [] };
+      return response;
+    },
+  });
+  assert.equal(result.status, 'limited');
+  assert.equal(calls, 3);
+  assert.equal(result.finalAudit.length, 0);
+  assert.ok(result.limitations.some(message => message.includes('supplied no evidence')));
+});
+
+test('one exhausted specialist does not discard another specialist result', async () => {
+  const fixture = new DemoModel();
+  const result = await runTask({ ...demoInput, limits: { maxRepairRounds: 0, maxMessageRounds: 0 } }, {
+    complete: async request => {
+      if (request.stage === 'specialist' && request.context.task.id === 'size') {
+        const error = new ModelError('invalid specialist output', { format: true });
+        error.code = 'MODEL_INVALID_JSON';
+        throw error;
+      }
+      return fixture.complete(request);
+    },
+  });
+  assert.equal(result.status, 'completed');
+  assert.ok(result.evidence.some(claim => claim.taskId === 'duration'));
+  assert.ok(result.events.some(event => event.stage === 'specialist_failed' && event.taskId === 'size'));
+  assert.ok(result.limitations.some(message => message.includes('remaining agents continued')));
+});

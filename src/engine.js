@@ -140,15 +140,24 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
   }
   async function execute(selected, feedback) {
     const pending = new Set(selected);
+    const failures = [];
     while (pending.size) {
       const ready = plan.tasks.filter(t => pending.has(t.id) && t.dependsOn.every(d => !pending.has(d)));
       if (!ready.length) throw new Error('No runnable tasks');
       const results = await Promise.allSettled(ready.map(t => work(t, feedback)));
-      const failure = results.find(r => r.status === 'rejected');
-      if (failure) throw failure.reason;
-      ready.forEach(t => pending.delete(t.id));
+      results.forEach((result, index) => {
+        const task = ready[index];
+        pending.delete(task.id);
+        if (result.status !== 'rejected') return;
+        if (result.reason instanceof BudgetError || signal.aborted) throw result.reason;
+        const detail = { taskId: task.id, ...errorDetails(result.reason) };
+        failures.push(detail);
+        limitations.push(`Specialist ${task.id} failed after bounded retries; remaining agents continued with available evidence.`);
+        emit('specialist_failed', detail);
+      });
     }
     graph.checkStructure();
+    return failures;
   }
   try {
     if (mode === 'baseline') {
@@ -171,7 +180,8 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       validatePlan(plan, limits.maxAgents); emit('planned', { plan });
       await execute(new Set(plan.tasks.map(t => t.id)));
       // No semantic reviewer can validate a claim with no source or tool evidence.
-      if (graph.snapshot().length && graph.snapshot().every(c => c.evidence.length === 0)) {
+      const initialClaims = graph.snapshot();
+      if (!initialClaims.length || initialClaims.every(c => c.evidence.length === 0)) {
         graph.review([]);
         throw new BudgetError('Specialists supplied no evidence. Provide source text or enable retrieval for the required HTTPS hosts; unsupported claims were withheld.');
       }

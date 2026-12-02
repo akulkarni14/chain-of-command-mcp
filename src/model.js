@@ -114,11 +114,15 @@ export class ChatModel {
     this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl; this.timeoutMs = timeoutMs; this.provider = provider; this.requestOptions = requestOptions; this.structuredOutput = structuredOutput; this.strictStructuredOutput = strictStructuredOutput;
   }
   async complete({ stage, context, schema, maxOutputTokens, signal }, { apiKey = this.apiKey } = {}) {
+    // If strict generation itself failed, use JSON Object Mode for the existing
+    // bounded format retry. The engine still validates the result with Zod.
+    const formatFallback = this.structuredOutput && Boolean(context?.outputCorrection);
+    const strictOnWire = this.strictStructuredOutput && !formatFallback;
     // Strict output requires an object root; nest tool unions only on the wire.
     // Groq rejects JSON Schema's URI format. Zod still validates URLs in the engine.
     const responseSchema = this.structuredOutput ? JSON.parse(schema, (key, value) =>
-      this.strictStructuredOutput && key === 'format' && value === 'uri' ? undefined : value) : undefined;
-    const wrapped = this.strictStructuredOutput && Array.isArray(responseSchema?.anyOf);
+      strictOnWire && key === 'format' && value === 'uri' ? undefined : value) : undefined;
+    const wrapped = strictOnWire && Array.isArray(responseSchema?.anyOf);
     const wireSchema = wrapped ? {
       type: 'object', properties: { result: responseSchema },
       required: ['result'], additionalProperties: false,
@@ -144,7 +148,9 @@ export class ChatModel {
       body: JSON.stringify({
         model: this.model, max_tokens: maxOutputTokens,
         ...this.requestOptions,
-        ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: this.strictStructuredOutput, schema: wireSchema } } } : {}),
+        ...(this.structuredOutput ? { response_format: formatFallback
+          ? { type: 'json_object' }
+          : { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: strictOnWire, schema: wireSchema } } } : {}),
         messages: [
           { role: 'system', content: wirePrompt },
           { role: 'user', content: JSON.stringify(context) },
