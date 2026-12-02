@@ -35,6 +35,24 @@ test('Groq rate limits are retryable and response bodies are not exposed', async
   await assert.rejects(model.complete(args), error => error.retryable === true && error.code === 'HTTP_429' && !error.message.includes('PRIVATE'));
 });
 
+test('Groq uses a backup key only after the primary key is rate limited', async () => {
+  const credentials = [];
+  const model = new GroqModel({ apiKey: 'primary-secret', backupApiKey: 'backup-secret', fetchImpl: async (_, options) => {
+    credentials.push(options.headers.Authorization);
+    if (credentials.length === 1) return new Response('rate limited', { status: 429 });
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"criteria":["answer"],"tasks":[{"id":"a","role":"researcher","instruction":"answer","dependsOn":[]}]}' } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  } });
+  await model.complete(args);
+  assert.deepEqual(credentials, ['Bearer primary-secret', 'Bearer backup-secret']);
+});
+
+test('Groq never uses a backup key for authentication failures', async () => {
+  let requests = 0;
+  const model = new GroqModel({ apiKey: 'primary-secret', backupApiKey: 'backup-secret', fetchImpl: async () => { requests++; return new Response('denied', { status: 401 }); } });
+  await assert.rejects(model.complete(args), /HTTP 401/);
+  assert.equal(requests, 1);
+});
+
 test('Groq authentication failures are not retryable', async () => {
   const model = new GroqModel({ apiKey: 'fixture-secret', fetchImpl: async () => new Response('PRIVATE provider detail', { status: 401 }) });
   await assert.rejects(model.complete(args), error => error.retryable === false && error.code === 'HTTP_401');

@@ -56,6 +56,35 @@ test('planner rejects cycles and missing dependencies', () => {
   assert.throws(() => validatePlan({ tasks: [{ id: 'a', dependsOn: ['missing'] }] }, 4), /unknown/);
 });
 
+for (const maxAgents of [1, 2, 4]) {
+  test(`planner contract and server validation enforce a ${maxAgents}-specialist limit`, async () => {
+    const fixture = new DemoModel();
+    let schemaLimit, contextLimit;
+    const model = {
+      complete: async request => {
+        if (request.stage === 'planner') {
+          const schema = JSON.parse(request.schema);
+          schemaLimit = schema.properties?.tasks?.maxItems ?? schema.anyOf?.find(candidate => candidate.properties?.tasks)?.properties.tasks.maxItems;
+          contextLimit = request.context.maxAgents;
+          const allTasks = [
+            { id: 'size', role: 'Pilot analyst', instruction: 'Find pilot size and duration when assigned alone.', dependsOn: [] },
+            { id: 'duration', role: 'Schedule analyst', instruction: 'Find pilot duration.', dependsOn: [] },
+            { id: 'scope', role: 'Scope analyst', instruction: 'Check scope.', dependsOn: [] },
+            { id: 'constraints', role: 'Constraint analyst', instruction: 'Check constraints.', dependsOn: [] },
+          ];
+          return { value: { criteria: ['Report the pilot size and duration accurately'], tasks: allTasks.slice(0, maxAgents) }, usage: { total_tokens: 1 } };
+        }
+        return fixture.complete(request);
+      },
+    };
+    const result = await runTask({ ...demoInput, limits: { maxAgents, maxRepairRounds: 0, maxMessageRounds: 0 } }, model);
+    assert.equal(schemaLimit, maxAgents);
+    assert.equal(contextLimit, maxAgents);
+    assert.ok(result.plan.tasks.length <= maxAgents);
+    assert.throws(() => validatePlan({ tasks: Array.from({ length: maxAgents + 1 }, (_, i) => ({ id: `t${i}`, dependsOn: [] })) }, maxAgents), /exceeds specialist limit/);
+  });
+}
+
 test('call budgets are enforced across parallel workers', async () => {
   const result = await runTask({ ...demoInput, limits: { maxCalls: 2 } }, new DemoModel());
   assert.equal(result.status, 'limited'); assert.equal(result.usage.calls, 2);

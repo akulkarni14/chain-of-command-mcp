@@ -1,5 +1,5 @@
 ﻿import { z } from 'zod';
-import { inputSchema, planSchema, findingSchema, reviewSchema, answerSchema, adaptationSchema, synthesisSchema, auditSchema, toolRequestSchema } from './schemas.js';
+import { inputSchema, planSchema, taskSchema, findingSchema, reviewSchema, answerSchema, adaptationSchema, synthesisSchema, auditSchema, toolRequestSchema } from './schemas.js';
 import { EvidenceGraph, validatePlan } from './graph.js';
 import { ResearchTools } from './tools.js';
 import { ModelError } from './model.js';
@@ -157,7 +157,10 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       }
       limitations.push(...previous.limitations, 'Single-agent baseline; no independent review performed.');
     } else {
-      plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, planSchema);
+      // Make the specialist limit part of the provider-enforced response contract as well as
+      // validating it below. The planner must consolidate related responsibilities itself.
+      const constrainedPlanSchema = planSchema.extend({ tasks: z.array(taskSchema).min(1).max(limits.maxAgents) });
+      plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, constrainedPlanSchema);
       validatePlan(plan, limits.maxAgents); emit('planned', { plan });
       await execute(new Set(plan.tasks.map(t => t.id)));
       const finalCalls = ablation === 'no_review' ? 1 : 2;

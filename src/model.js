@@ -113,7 +113,7 @@ export class ChatModel {
     this.url = baseUrl.replace(/\/$/, '') + '/chat/completions';
     this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl; this.timeoutMs = timeoutMs; this.provider = provider; this.requestOptions = requestOptions; this.structuredOutput = structuredOutput;
   }
-  async complete({ stage, context, schema, maxOutputTokens, signal }) {
+  async complete({ stage, context, schema, maxOutputTokens, signal }, { apiKey = this.apiKey } = {}) {
     let response; const started = Date.now(); const timeout = AbortSignal.timeout(this.timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     logEvent('model_request_started', { stage, provider: this.provider, model: this.model, timeoutMs: this.timeoutMs });
@@ -129,7 +129,7 @@ export class ChatModel {
     };
     try { response = await this.fetch(this.url, {
       method: 'POST', signal: requestSignal, redirect: 'error',
-      headers: { 'Content-Type': 'application/json', ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}) },
+      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
       body: JSON.stringify({
         model: this.model, max_tokens: maxOutputTokens,
         ...this.requestOptions,
@@ -176,11 +176,20 @@ export class ChatModel {
 }
 
 export class GroqModel extends ChatModel {
-  constructor({ apiKey = process.env.GROQ_API_KEY ?? process.env.groq_api_key, model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b', fetchImpl = fetch, timeoutMs = Number(process.env.GROQ_TIMEOUT_MS || 30000) } = {}) {
+  constructor({ apiKey = process.env.GROQ_API_KEY ?? process.env.groq_api_key, backupApiKey = process.env.GROQ_API_KEY_BACKUP ?? process.env.groq_api_key_backup, model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b', fetchImpl = fetch, timeoutMs = Number(process.env.GROQ_TIMEOUT_MS || 30000) } = {}) {
     if (!apiKey) throw new Error('Set GROQ_API_KEY in the server environment');
     super({
       baseUrl: 'https://api.groq.com/openai/v1', model, apiKey, fetchImpl, timeoutMs, provider: 'groq',
       requestOptions: { reasoning_effort: 'low', include_reasoning: false }, structuredOutput: true,
     });
+    this.backupApiKey = backupApiKey || undefined;
+  }
+  async complete(request) {
+    try { return await super.complete(request, { apiKey: this.apiKey, credential: 'primary' }); }
+    catch (error) {
+      if (!this.backupApiKey || error?.code !== 'HTTP_429') throw error;
+      logEvent('model_backup_key_used', { stage: request.stage, provider: 'groq', model: this.model, reason: 'primary_rate_limited' }, 'warn');
+      return super.complete(request, { apiKey: this.backupApiKey, credential: 'backup' });
+    }
   }
 }
