@@ -2,7 +2,7 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer } from './server.js';
-import { SamplingModel } from './model.js';
+import { GroqModel, SamplingModel } from './model.js';
 import { logEvent, errorDetails } from './logging.js';
 import { JobStore } from './store.js';
 import { ResearchTools } from './tools.js';
@@ -33,12 +33,12 @@ async function readJson(req) {
 export async function createHttpServer({ model, store, tools, port = Number(process.env.PORT || 3000), host = process.env.HOST || '0.0.0.0' } = {}) {
   const sessions = new Map();
   const requestCounts = new Map();
-  const configuredModel = model; // Dependency injection for tests; production is client sampling only.
+  const configuredModel = model ?? new GroqModel();
   const sharedStore = store ?? new JobStore(process.env.DATA_DIR || fileURLToPath(new URL('../.data/tasks', import.meta.url)));
   const sharedTools = tools ?? new ResearchTools({ allowedHosts: (process.env.RESEARCH_ALLOWED_HOSTS ?? '').split(',') });
   // Load once at process start. Loading per session marked live jobs interrupted.
   const jobs = new Map(sharedStore.load().map(job => [job.id, job]));
-  const modelMode = configuredModel ? 'server-provider' : 'client-sampling';
+  const modelMode = configuredModel instanceof SamplingModel ? 'client-sampling' : 'server-provider';
   const app = http.createServer(async (req, res) => {
     const pathname = new URL(req.url, 'http://localhost').pathname;
     headers(res);
@@ -56,7 +56,7 @@ export async function createHttpServer({ model, store, tools, port = Number(proc
         let session = sessionId && sessions.get(sessionId);
         if (!session) {
           if (sessionId) { res.writeHead(404, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: 'Unknown MCP session' })); }
-          const sessionModel = configuredModel ?? new SamplingModel(undefined, { requestBound: true });
+          const sessionModel = configuredModel;
           const id = randomUUID();
           const mcp = createServer(sessionModel, { store: sharedStore, tools: sharedTools, jobs, sessionId: id });
           if (sessionModel instanceof SamplingModel) sessionModel.attach(mcp.server);
@@ -109,7 +109,7 @@ export async function createHttpServer({ model, store, tools, port = Number(proc
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const app = await createHttpServer();
-    logEvent('server_started', { transport: 'streamable-http', modelMode: 'client-sampling' });
+    logEvent('server_started', { transport: 'streamable-http', modelMode: 'server-provider', provider: 'groq', model: process.env.GROQ_MODEL || 'openai/gpt-oss-20b' });
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => { await app.close(); process.exit(0); });
   } catch (error) { logEvent('server_start_failed', errorDetails(error), 'error'); process.exitCode = 1; }
 }

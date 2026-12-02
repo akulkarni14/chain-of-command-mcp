@@ -15,15 +15,15 @@ npm.cmd run evaluate -- --demo
 
 Demos use deterministic fixtures, not a language model. The orchestration demo deliberately reports 25 users against a source saying 20; review repairs that specialist while preserving the other specialist's work. These demos establish control flow, not model quality.
 
-For the optional local dashboard or evaluation CLI with a separately configured model:
+For live agent execution with Groq:
 
 ```powershell
 Copy-Item .env.example .env
-# Set MODEL_BASE_URL, MODEL_NAME and, if required, MODEL_API_KEY.
+# Set GROQ_API_KEY. GROQ_MODEL is optional.
 npm.cmd start
 ```
 
-Use a chat-completions-compatible endpoint supporting JSON text responses and `max_tokens`. This configuration is not required by the public MCP endpoint, which uses client-side sampling. Credentials stay in the local environment and are never included in this repository.
+The production MCP server calls Groq internally. The API key stays in the server environment and is never returned to MCP clients or written to application logs. The default is `openai/gpt-oss-20b`, the lowest model verified with this Groq account; override it with `GROQ_MODEL`.
 
 ## Connect to the public MCP server
 
@@ -33,9 +33,9 @@ The deployed server is available over unauthenticated HTTPS Streamable HTTP at:
 https://chain-of-command-mcp.onrender.com/mcp
 ```
 
-Add that URL as a remote MCP server in an MCP-compatible assistant. No local Node.js process, local path, API key, or password is required. The server handles MCP transport, sessions, task orchestration and persistence; the connected assistant supplies model sampling.
+Add that URL as a remote MCP server in an MCP-compatible assistant. MCP clients need no local Node.js process, API key, password, or authentication token. The hosted server handles MCP transport, task orchestration, persistence, and Groq inference.
 
-After calling `submit_task`, repeatedly call `get_task_progress` or `get_task_result` until the task completes. These polling requests carry the sampling exchange on their response stream.
+After calling `submit_task`, repeatedly call `get_task_progress` or `get_task_result` until the task completes.
 
 For the MCP protocol details, see the [official MCP SDK documentation](https://ts.sdk.modelcontextprotocol.io/server).
 
@@ -194,6 +194,6 @@ The ZIP includes the source, interface, examples, tests, setup documentation and
 
 For actual quality evaluation, use held-out cases and independent grades. `npm.cmd run start:http` serves an unauthenticated Streamable HTTP MCP endpoint at `/mcp` with session-based POST/GET/DELETE transport. It binds to `0.0.0.0` by default; set `PORT` and `HOST` as needed. `/health` reports transport, authentication, and model mode without exposing secrets.
 
-Production MCP entry points use client sampling exclusively and ignore model-provider environment settings. The connected client must advertise `sampling` during initialization; successful tool discovery does not prove sampling support. After `submit_task`, repeatedly call `get_task_progress` or `get_task_result`: each poll processes the currently queued sampling batch on its own POST response stream. No standalone GET stream is required. The included Dockerfile is ready for a long-lived Node.js host. A hosting provider must still supply the public HTTPS address; after deployment, give judges `https://YOUR-HOST/mcp`.
+Production MCP entry points use Groq for planner, specialist, reviewer, repair, synthesis and final-audit calls. The included Dockerfile is ready for a long-lived Node.js host. The deployed endpoint is `https://chain-of-command-mcp.onrender.com/mcp`.
 
-Sampling has a 45-second queue-plus-response deadline by default (`SAMPLING_TIMEOUT_MS`). This is explicit and separate from the overall task deadline. Increase it only with client/tool-call timeouts configured accordingly. JSON events on stderr are visible in Render runtime logs, including `session_initialized` (`samplingSupported`), `sampling_queued`, `sampling_started`, `sampling_completed`, `sampling_failed`, task stages and recovery. Failure events identify the task, stage, queue/response phase, elapsed time, error name and protocol code. Original exceptions remain available as `cause`; arbitrary client error messages, error data, prompts and model output are not logged because they can contain private data.
+In Render, configure `GROQ_API_KEY` as a secret environment variable and optionally set `GROQ_MODEL` (default: `openai/gpt-oss-20b`). Local `.env` values are not uploaded or copied to Render. Optional `GROQ_TIMEOUT_MS` controls the per-request deadline and defaults to 30000 milliseconds. JSON events on stderr report model start, completion, failure, duration, HTTP status and retryability without logging keys, prompts, provider response bodies or model output.

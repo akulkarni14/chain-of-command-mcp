@@ -5,7 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { runTask } from './engine.js';
 import { inputSchema, limitsSchema, sourceSchema } from './schemas.js';
-import { SamplingModel } from './model.js';
+import { GroqModel } from './model.js';
 import { JobStore } from './store.js';
 import { ResearchTools } from './tools.js';
 import { executionContext, logEvent, errorDetails } from './logging.js';
@@ -21,7 +21,7 @@ export function createServer(model, { store, tools = new ResearchTools(), modelF
     catch (error) { logEvent('task_storage_failed', { taskId: job.id, sessionId, ...errorDetails(error) }, 'error'); job.storageError = 'Task history could not be saved to disk.'; job.controller?.abort(); }
   }
   server.registerTool('submit_task', {
-    description: 'Start an evidence-reviewed agent team or baseline. Requires client sampling capability. Returns a task ID immediately; repeatedly call get_task_progress or get_task_result to process client sampling batches until finished.',
+    description: 'Start an evidence-reviewed agent team or baseline using the server model. Returns a task ID immediately; poll get_task_progress or get_task_result until finished.',
     inputSchema: {
       prompt: z.string().min(1).max(30000), sources: z.array(sourceSchema).max(30).optional(),
       limits: limitsSchema.optional(), mode: z.enum(['team', 'baseline']).optional(),
@@ -59,7 +59,7 @@ export function createServer(model, { store, tools = new ResearchTools(), modelF
     description: 'List retained task IDs and statuses, including tasks from earlier server sessions.', inputSchema: {},
   }, async () => reply({ tasks: [...jobs.values()].map(j => ({ taskId: j.id, status: j.status, createdAt: j.createdAt })) }));
   server.registerTool('get_task_progress', {
-    description: 'Advance queued client sampling for this task, then get status and recent events. Repeat until finished.', inputSchema: { taskId: z.string() },
+    description: 'Get task status and recent events. Repeat until finished.', inputSchema: { taskId: z.string() },
   }, async ({ taskId }, extra) => { const j = lookup(taskId); await model?.pump?.(taskId, extra); return reply({ taskId, status: j.status, events: j.progress.slice(-20), storageError: j.storageError }); });
   server.registerTool('get_task_result', {
     description: 'Retrieve the audited answer, evidence, review history, tools, limitations and usage.', inputSchema: { taskId: z.string() },
@@ -98,11 +98,10 @@ export function createServer(model, { store, tools = new ResearchTools(), modelF
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const model = new SamplingModel(undefined, { requestBound: true });
+    const model = new GroqModel();
     const store = new JobStore(process.env.DATA_DIR || fileURLToPath(new URL('../.data/tasks', import.meta.url)));
     const tools = new ResearchTools({ allowedHosts: (process.env.RESEARCH_ALLOWED_HOSTS ?? '').split(',') });
     const server = createServer(model, { store, tools });
-    if (model instanceof SamplingModel) model.attach(server.server);
     await server.connect(new StdioServerTransport());
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

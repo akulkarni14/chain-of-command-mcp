@@ -104,36 +104,53 @@ export class SamplingModel {
   }
 }
 export class ChatModel {
-  constructor({ baseUrl, model, apiKey = '', fetchImpl = fetch }) {
+  constructor({ baseUrl, model, apiKey = '', fetchImpl = fetch, timeoutMs = 30000, provider = 'compatible', requestOptions = {}, structuredOutput = false }) {
     if (!baseUrl || !model) throw new Error('Set MODEL_BASE_URL and MODEL_NAME in .env');
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw new Error('Model timeout must be between 1 and 300000 milliseconds');
     const url = new URL(baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Invalid model endpoint');
     if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Remote model endpoints require HTTPS');
     this.url = baseUrl.replace(/\/$/, '') + '/chat/completions';
-    this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl;
+    this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl; this.timeoutMs = timeoutMs; this.provider = provider; this.requestOptions = requestOptions; this.structuredOutput = structuredOutput;
   }
   async complete({ stage, context, schema, maxOutputTokens, signal }) {
-    let response;
+    let response; const started = Date.now(); const timeout = AbortSignal.timeout(this.timeoutMs);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    logEvent('model_request_started', { stage, provider: this.provider, model: this.model, timeoutMs: this.timeoutMs });
     const transportError = error => {
       signal?.throwIfAborted();
+      if (timeout.aborted) {
+        const failure = new ModelError('Model request timed out', { retryable: true });
+        failure.code = 'MODEL_TIMEOUT'; failure.cause = error; return failure;
+      }
       const code = error.cause?.code ?? error.code;
-      return new ModelError('Model connection interrupted', { retryable: ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code) });
+      const failure = new ModelError('Model connection interrupted', { retryable: ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code) });
+      failure.cause = error; failure.code = typeof code === 'string' ? code : undefined; return failure;
     };
     try { response = await this.fetch(this.url, {
-      method: 'POST', signal, redirect: 'error',
+      method: 'POST', signal: requestSignal, redirect: 'error',
       headers: { 'Content-Type': 'application/json', ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}) },
       body: JSON.stringify({
         model: this.model, max_tokens: maxOutputTokens,
+        ...this.requestOptions,
+        ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: false, schema: JSON.parse(schema) } } } : {}),
         messages: [
           { role: 'system', content: systemPrompt(stage, schema) },
           { role: 'user', content: JSON.stringify(context) },
         ],
       }),
-    }); } catch (error) { throw transportError(error); }
+    }); } catch (error) {
+      const failure = transportError(error);
+      logEvent('model_request_failed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, timeoutMs: this.timeoutMs, ...errorDetails(failure) }, 'error');
+      throw failure;
+    }
     // Do not echo provider error bodies: they may contain credentials or prompts.
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      throw new ModelError(`Model request failed (HTTP ${response.status})`, { retryable: [408, 429, 500, 502, 503, 504].includes(response.status) });
+      const failure = new ModelError(`Model request failed (HTTP ${response.status})`, { retryable: [408, 429, 500, 502, 503, 504].includes(response.status) });
+      failure.code = `HTTP_${response.status}`;
+      logEvent('model_request_failed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, httpStatus: response.status, retryable: failure.retryable, ...errorDetails(failure) }, 'error');
+      throw failure;
     }
     let data;
     try { data = await response.json(); }
@@ -145,7 +162,25 @@ export class ChatModel {
     const content = data.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new Error('Model returned no text');
     const json = content.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1');
-    try { return { value: JSON.parse(json), usage: data.usage ?? null }; }
-    catch { throw new ModelError('Model returned invalid JSON', { format: true }); }
+    try {
+      const result = { value: JSON.parse(json), usage: data.usage ?? null };
+      logEvent('model_request_completed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, usage: data.usage ?? null });
+      return result;
+    }
+    catch (cause) {
+      const failure = new ModelError('Model returned invalid JSON', { format: true }); failure.cause = cause;
+      logEvent('model_request_failed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, category: 'invalid_json', ...errorDetails(failure) }, 'error');
+      throw failure;
+    }
+  }
+}
+
+export class GroqModel extends ChatModel {
+  constructor({ apiKey = process.env.GROQ_API_KEY ?? process.env.groq_api_key, model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b', fetchImpl = fetch, timeoutMs = Number(process.env.GROQ_TIMEOUT_MS || 30000) } = {}) {
+    if (!apiKey) throw new Error('Set GROQ_API_KEY in the server environment');
+    super({
+      baseUrl: 'https://api.groq.com/openai/v1', model, apiKey, fetchImpl, timeoutMs, provider: 'groq',
+      requestOptions: { reasoning_effort: 'low', include_reasoning: false }, structuredOutput: true,
+    });
   }
 }

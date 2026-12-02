@@ -107,7 +107,8 @@ test('HTTP adapter passes auth, signal and token ceiling without exposing error 
   const model = new ChatModel({ baseUrl: 'http://localhost:8000/v1', model: 'test', apiKey: 'test-secret', fetchImpl: async (url, options) => {
     assert.equal(url, 'http://localhost:8000/v1/chat/completions');
     assert.equal(options.headers.Authorization, 'Bearer test-secret');
-    assert.equal(options.signal, controller.signal);
+    assert.ok(options.signal instanceof AbortSignal);
+    assert.equal(options.signal.aborted, false);
     assert.equal(JSON.parse(options.body).max_tokens, 100);
     return { ok: false, status: 401 };
   } });

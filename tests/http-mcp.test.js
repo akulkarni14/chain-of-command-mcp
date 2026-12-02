@@ -5,6 +5,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { CreateMessageRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createHttpServer } from '../src/http-server.js';
 import { DemoModel } from '../src/demo-model.js';
+import { SamplingModel } from '../src/model.js';
 
 function memoryStore() {
   const records = new Map();
@@ -21,8 +22,10 @@ async function samplingClient(app, handler, capabilities = { sampling: {} }) {
   return { client, transport, call: async (name, args = {}) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text) };
 }
 
+const createSamplingHttpServer = options => createHttpServer({ ...options, model: new SamplingModel(undefined, { requestBound: true }) });
+
 test('reproduces SDK timeout when sampling has no related request and no GET stream', async t => {
-  const app = await createHttpServer({ store: memoryStore(), port: 0, host: '127.0.0.1' });
+  const app = await createSamplingHttpServer({ store: memoryStore(), port: 0, host: '127.0.0.1' });
   t.after(() => app.close());
   let received = false;
   const { client } = await samplingClient(app, async () => { received = true; throw new Error('unexpected'); });
@@ -33,7 +36,7 @@ test('reproduces SDK timeout when sampling has no related request and no GET str
 });
 
 test('unsupported HTTP clients fail promptly and polling exposes the cause', async t => {
-  const app = await createHttpServer({ store: memoryStore(), port: 0, host: '127.0.0.1' });
+  const app = await createSamplingHttpServer({ store: memoryStore(), port: 0, host: '127.0.0.1' });
   t.after(() => app.close());
   const { client, call } = await samplingClient(app, undefined, {});
   t.after(() => client.close());
@@ -47,7 +50,7 @@ test('unsupported HTTP clients fail promptly and polling exposes the cause', asy
 for (const action of ['reject', 'cancel', 'disconnect', 'stream_disconnect', 'timeout']) {
   test(`HTTP sampling ${action} settles task and clears pending requests`, async t => {
     const store = memoryStore();
-    const app = await createHttpServer({ store, port: 0, host: '127.0.0.1' });
+    const app = await createSamplingHttpServer({ store, port: 0, host: '127.0.0.1' });
     t.after(() => app.close());
     let started;
     const received = new Promise(resolve => { started = resolve; });
@@ -80,7 +83,7 @@ for (const action of ['reject', 'cancel', 'disconnect', 'stream_disconnect', 'ti
 test('opening another session does not reload or interrupt running jobs', async t => {
   const store = memoryStore(); let loads = 0;
   store.load = () => { loads++; return []; };
-  const app = await createHttpServer({ store, port: 0, host: '127.0.0.1' });
+  const app = await createSamplingHttpServer({ store, port: 0, host: '127.0.0.1' });
   t.after(() => app.close());
   const first = await samplingClient(app, async () => { throw new Error('unused'); });
   const { taskId } = await first.call('submit_task', { prompt: 'test' });
@@ -113,7 +116,7 @@ test('Streamable HTTP MCP endpoint supports initialize, discovery and task execu
 });
 
 test('public endpoint completes sampling over polling POST streams without a standalone GET stream', async t => {
-  const app = await createHttpServer({ port: 0, host: '127.0.0.1' });
+  const app = await createSamplingHttpServer({ port: 0, host: '127.0.0.1' });
   t.after(() => app.close());
   const fixture = new DemoModel();
   const client = new Client({ name: 'sampling-client', version: '1.0.0' }, { capabilities: { sampling: {} } });
