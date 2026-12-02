@@ -64,3 +64,50 @@ test('Groq requests have a bounded timeout', async () => {
   }) });
   await assert.rejects(model.complete(args), error => error.retryable === true && error.code === 'MODEL_TIMEOUT');
 });
+
+// Exercise actual tool-capable Zod schemas, not placeholder schemas.
+test('strict Groq tool unions use an object root and retain server URL validation', async () => {
+  const { z } = await import('zod');
+  const { findingSchema, toolRequestSchema } = await import('../src/schemas.js');
+  const schema = JSON.stringify(z.toJSONSchema(z.union([findingSchema, toolRequestSchema])));
+  for (const value of [{ summary: 'done', claims: [], messages: [] }, { toolRequests: [{ name: 'calculate', expression: '2+2' }] }]) {
+    const model = new GroqModel({ apiKey: 'fixture', fetchImpl: async (_, options) => {
+      const body = JSON.parse(options.body);
+      const wire = body.response_format.json_schema;
+      assert.equal(wire.strict, true);
+      assert.equal(wire.schema.type, 'object');
+      assert.equal(wire.schema.anyOf, undefined);
+      assert.deepEqual(wire.schema.required, ['result']);
+      assert.equal(wire.schema.additionalProperties, false);
+      assert.ok(wire.schema.properties.result.anyOf);
+      assert.ok(!JSON.stringify(wire.schema).includes('"format":"uri"'));
+      assert.match(body.messages[0].content, /wrap the chosen response/);
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ result: value }) } }] }));
+    } });
+    const result = await model.complete({ ...args, stage: 'specialist', schema });
+    assert.deepEqual(result.value, value);
+  }
+  assert.ok(schema.includes('"format":"uri"'));
+  assert.equal(toolRequestSchema.safeParse({ toolRequests: [{ name: 'fetch_url', url: 'invalid' }] }).success, false);
+});
+
+test('full orchestration passes through strict Groq wire envelopes', async () => {
+  const { runTask } = await import('../src/engine.js');
+  const { DemoModel, demoInput } = await import('../src/demo-model.js');
+  const fixture = new DemoModel(); const stages = new Set();
+  const model = new GroqModel({ apiKey: 'fixture', fetchImpl: async (_, options) => {
+    const body = JSON.parse(options.body);
+    const stage = body.messages[0].content.match(/^You are the (\w+) agent/)[1];
+    stages.add(stage);
+    const schema = body.response_format.json_schema.schema;
+    assert.equal(schema.type, 'object');
+    assert.ok(!JSON.stringify(schema).includes('"format":"uri"'));
+    const response = await fixture.complete({ stage, context: JSON.parse(body.messages[1].content) });
+    const value = schema.properties?.result ? { result: response.value } : response.value;
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(value) } }] }));
+  } });
+  const result = await runTask(demoInput, model);
+  assert.equal(result.status, 'completed');
+  assert.ok(result.answer);
+  for (const stage of ['planner', 'specialist', 'independent_reviewer', 'reviewer', 'synthesizer', 'final_auditor']) assert.ok(stages.has(stage), stage);
+});

@@ -114,6 +114,17 @@ export class ChatModel {
     this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl; this.timeoutMs = timeoutMs; this.provider = provider; this.requestOptions = requestOptions; this.structuredOutput = structuredOutput; this.strictStructuredOutput = strictStructuredOutput;
   }
   async complete({ stage, context, schema, maxOutputTokens, signal }, { apiKey = this.apiKey } = {}) {
+    // Strict output requires an object root; nest tool unions only on the wire.
+    // Groq rejects JSON Schema's URI format. Zod still validates URLs in the engine.
+    const responseSchema = this.structuredOutput ? JSON.parse(schema, (key, value) =>
+      this.strictStructuredOutput && key === 'format' && value === 'uri' ? undefined : value) : undefined;
+    const wrapped = this.strictStructuredOutput && Array.isArray(responseSchema?.anyOf);
+    const wireSchema = wrapped ? {
+      type: 'object', properties: { result: responseSchema },
+      required: ['result'], additionalProperties: false,
+    } : responseSchema;
+    const wirePrompt = systemPrompt(stage, schema) + (wrapped
+      ? ' For transport, wrap the chosen response in a single object with the required key "result". Return {"result": <the chosen response>}.' : '');
     let response; const started = Date.now(); const timeout = AbortSignal.timeout(this.timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     logEvent('model_request_started', { stage, provider: this.provider, model: this.model, timeoutMs: this.timeoutMs });
@@ -133,9 +144,9 @@ export class ChatModel {
       body: JSON.stringify({
         model: this.model, max_tokens: maxOutputTokens,
         ...this.requestOptions,
-        ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: this.strictStructuredOutput, schema: JSON.parse(schema) } } } : {}),
+        ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: this.strictStructuredOutput, schema: wireSchema } } } : {}),
         messages: [
-          { role: 'system', content: systemPrompt(stage, schema) },
+          { role: 'system', content: wirePrompt },
           { role: 'user', content: JSON.stringify(context) },
         ],
       }),
@@ -163,7 +174,11 @@ export class ChatModel {
     if (typeof content !== 'string') throw new Error('Model returned no text');
     const json = content.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1');
     try {
-      const result = { value: JSON.parse(json), usage: data.usage ?? null };
+      const parsed = JSON.parse(json);
+      if (wrapped && (!parsed || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'result'))) {
+        throw new ModelError('Model returned an invalid structured response envelope', { format: true });
+      }
+      const result = { value: wrapped ? parsed.result : parsed, usage: data.usage ?? null };
       logEvent('model_request_completed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, usage: data.usage ?? null });
       return result;
     }

@@ -21,7 +21,7 @@ const result = await runTask({
   sources: [source],
   limits: {
     maxAgents: 2, maxCalls: 14, maxOutputTokens: 1000, maxTotalOutputTokens: 14000,
-    timeoutMs: 240000, maxRepairRounds: 0, maxToolCalls: 0, maxToolRounds: 0,
+    timeoutMs: 240000, maxRepairRounds: 0, maxToolCalls: 2, maxToolRounds: 1,
     maxModelRetries: 1, maxMessageRounds: 0,
   },
 }, model);
