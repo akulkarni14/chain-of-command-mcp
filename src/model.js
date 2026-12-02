@@ -104,14 +104,14 @@ export class SamplingModel {
   }
 }
 export class ChatModel {
-  constructor({ baseUrl, model, apiKey = '', fetchImpl = fetch, timeoutMs = 30000, provider = 'compatible', requestOptions = {}, structuredOutput = false }) {
+  constructor({ baseUrl, model, apiKey = '', fetchImpl = fetch, timeoutMs = 30000, provider = 'compatible', requestOptions = {}, structuredOutput = false, strictStructuredOutput = false }) {
     if (!baseUrl || !model) throw new Error('Set MODEL_BASE_URL and MODEL_NAME in .env');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw new Error('Model timeout must be between 1 and 300000 milliseconds');
     const url = new URL(baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Invalid model endpoint');
     if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Remote model endpoints require HTTPS');
     this.url = baseUrl.replace(/\/$/, '') + '/chat/completions';
-    this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl; this.timeoutMs = timeoutMs; this.provider = provider; this.requestOptions = requestOptions; this.structuredOutput = structuredOutput;
+    this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl; this.timeoutMs = timeoutMs; this.provider = provider; this.requestOptions = requestOptions; this.structuredOutput = structuredOutput; this.strictStructuredOutput = strictStructuredOutput;
   }
   async complete({ stage, context, schema, maxOutputTokens, signal }, { apiKey = this.apiKey } = {}) {
     let response; const started = Date.now(); const timeout = AbortSignal.timeout(this.timeoutMs);
@@ -133,7 +133,7 @@ export class ChatModel {
       body: JSON.stringify({
         model: this.model, max_tokens: maxOutputTokens,
         ...this.requestOptions,
-        ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: false, schema: JSON.parse(schema) } } } : {}),
+        ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: this.strictStructuredOutput, schema: JSON.parse(schema) } } } : {}),
         messages: [
           { role: 'system', content: systemPrompt(stage, schema) },
           { role: 'user', content: JSON.stringify(context) },
@@ -180,7 +180,7 @@ export class GroqModel extends ChatModel {
     if (!apiKey) throw new Error('Set GROQ_API_KEY in the server environment');
     super({
       baseUrl: 'https://api.groq.com/openai/v1', model, apiKey, fetchImpl, timeoutMs, provider: 'groq',
-      requestOptions: { reasoning_effort: 'low', include_reasoning: false }, structuredOutput: true,
+      requestOptions: { reasoning_effort: 'low', include_reasoning: false }, structuredOutput: true, strictStructuredOutput: true,
     });
     this.backupApiKey = backupApiKey || undefined;
   }

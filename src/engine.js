@@ -160,7 +160,9 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       // Make the specialist limit part of the provider-enforced response contract as well as
       // validating it below. The planner must consolidate related responsibilities itself.
       const constrainedPlanSchema = planSchema.extend({ tasks: z.array(taskSchema).min(1).max(limits.maxAgents) });
-      plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, constrainedPlanSchema);
+      // Planning does not require a tool round. Sending the plan schema directly lets
+      // Groq's strict structured output enforce `tasks.maxItems` at generation time.
+      plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, constrainedPlanSchema, false);
       validatePlan(plan, limits.maxAgents); emit('planned', { plan });
       await execute(new Set(plan.tasks.map(t => t.id)));
       const finalCalls = ablation === 'no_review' ? 1 : 2;

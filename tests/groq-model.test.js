@@ -16,7 +16,7 @@ test('Groq model uses the official endpoint, configured model and bearer key', a
   const body = JSON.parse(request.options.body);
   assert.equal(body.model, 'fixture-model');
   assert.equal(body.response_format.type, 'json_schema');
-  assert.equal(body.response_format.json_schema.strict, false);
+  assert.equal(body.response_format.json_schema.strict, true);
   assert.deepEqual(body.response_format.json_schema.schema, {});
   assert.equal(body.reasoning_effort, 'low');
   assert.equal(body.include_reasoning, false);
