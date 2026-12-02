@@ -145,3 +145,33 @@ test('HTTP adapter passes auth, signal and token ceiling without exposing error 
   } });
   await assert.rejects(() => model.complete({ stage: 'planner', context: {}, schema: '{}', maxOutputTokens: 100, signal: controller.signal }), /HTTP 401/);
 });
+
+test('rate limit waits respect provider delay without adding repair rounds', async () => {
+  const { ModelError } = await import('../src/model.js');
+  let calls=0; const start=Date.now();
+  const result=await runTask({...demoInput,mode:'baseline',limits:{maxRepairRounds:0}}, {complete:async()=>{
+    if (++calls===1) {const e=new ModelError('rate limit',{retryable:true});e.code='HTTP_429';e.retryAfterMs=300;throw e;}
+    assert.ok(Date.now()-start>=280);return {value:{answer:'ok',limitations:[]}};
+  }});
+  assert.equal(result.status,'completed');assert.equal(calls,2);
+  assert.ok(result.events.some(e=>e.stage==='model_retry_wait' && e.waitMs===300));
+});
+test('rate limit longer than deadline returns limited without repeated requests', async () => {
+  const { ModelError } = await import('../src/model.js');let calls=0;
+  const result=await runTask({...demoInput,mode:'baseline',limits:{timeoutMs:1000}}, {complete:async()=>{
+    calls++;const e=new ModelError('rate limit',{retryable:true});e.retryAfterMs=5000;throw e;
+  }});
+  assert.equal(result.status,'limited');assert.equal(calls,1);
+});
+test('entirely uncited specialists are withheld before reviewer calls', async () => {
+  const fixture=new DemoModel();let reviewerCalls=0;
+  const result=await runTask({...demoInput,limits:{maxRepairRounds:0}}, {complete:async request=>{
+    if(request.stage.includes('reviewer')) reviewerCalls++;
+    const response=await fixture.complete(request);
+    if(request.stage==='specialist') for(const claim of response.value.claims) claim.evidence=[];
+    return response;
+  }});
+  assert.equal(result.status,'limited');assert.equal(reviewerCalls,0);
+  assert.ok(result.evidence.every(c=>c.status==='unresolved'));
+  assert.ok(result.limitations.some(s=>s.includes('supplied no evidence')));
+});

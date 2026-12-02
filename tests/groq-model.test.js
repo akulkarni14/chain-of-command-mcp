@@ -111,3 +111,18 @@ test('full orchestration passes through strict Groq wire envelopes', async () =>
   assert.ok(result.answer);
   for (const stage of ['planner', 'specialist', 'independent_reviewer', 'reviewer', 'synthesizer', 'final_auditor']) assert.ok(stages.has(stage), stage);
 });
+
+test('rate limits expose Retry-After without leaking response bodies', async () => {
+  const model = new GroqModel({ apiKey: 'fixture', backupApiKey: '', fetchImpl: async () => new Response('private', {status:429,headers:{'Retry-After':'2'}}) });
+  await assert.rejects(model.complete(args), e => e.code === 'HTTP_429' && e.retryAfterMs === 2000 && !e.message.includes('private'));
+});
+test('same backup credential is not retried as a separate quota', async () => {
+  let calls=0;
+  const model = new GroqModel({ apiKey:'same',backupApiKey:'same',fetchImpl:async()=>{calls++;return new Response('',{status:429});} });
+  await assert.rejects(model.complete(args)); assert.equal(calls,1);
+});
+
+test('provider JSON generation rejection uses existing format retry handling', async () => {
+ const model=new GroqModel({apiKey:'fixture',fetchImpl:async()=>new Response(JSON.stringify({error:{code:'json_validate_failed',message:'private',failed_generation:'private'}}),{status:400})});
+ await assert.rejects(model.complete(args), e=>e.format===true && e.code==='MODEL_INVALID_JSON' && !e.message.includes('private'));
+});

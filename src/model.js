@@ -157,9 +157,20 @@ export class ChatModel {
     }
     // Do not echo provider error bodies: they may contain credentials or prompts.
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
+      // Read only a recognized provider code; never retain or log generated text.
+      let invalidGeneration = false;
+      if (response.status === 400) {
+        try { invalidGeneration = (await response.json()).error?.code === 'json_validate_failed'; } catch {}
+      } else await response.body?.cancel().catch(() => {});
       const failure = new ModelError(`Model request failed (HTTP ${response.status})`, { retryable: [408, 429, 500, 502, 503, 504].includes(response.status) });
-      failure.code = `HTTP_${response.status}`;
+      failure.format = invalidGeneration;
+      failure.code = invalidGeneration ? 'MODEL_INVALID_JSON' : `HTTP_${response.status}`;
+      if (response.status === 429) {
+        const retryAfter = response.headers.get('retry-after');
+        const seconds = retryAfter === null ? NaN : Number(retryAfter);
+        const milliseconds = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+        failure.retryAfterMs = Number.isFinite(milliseconds) ? Math.max(0, milliseconds) : 1000;
+      }
       logEvent('model_request_failed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, httpStatus: response.status, retryable: failure.retryable, ...errorDetails(failure) }, 'error');
       throw failure;
     }
@@ -197,14 +208,18 @@ export class GroqModel extends ChatModel {
       baseUrl: 'https://api.groq.com/openai/v1', model, apiKey, fetchImpl, timeoutMs, provider: 'groq',
       requestOptions: { reasoning_effort: 'low', include_reasoning: false }, structuredOutput: true, strictStructuredOutput: true,
     });
-    this.backupApiKey = backupApiKey || undefined;
+    this.backupApiKey = backupApiKey && backupApiKey !== apiKey ? backupApiKey : undefined;
   }
   async complete(request) {
     try { return await super.complete(request, { apiKey: this.apiKey, credential: 'primary' }); }
     catch (error) {
       if (!this.backupApiKey || error?.code !== 'HTTP_429') throw error;
       logEvent('model_backup_key_used', { stage: request.stage, provider: 'groq', model: this.model, reason: 'primary_rate_limited' }, 'warn');
-      return super.complete(request, { apiKey: this.backupApiKey, credential: 'backup' });
+      try { return await super.complete(request, { apiKey: this.backupApiKey }); }
+      catch (backupError) {
+        if (backupError?.code === 'HTTP_429') backupError.retryAfterMs = Math.max(error.retryAfterMs ?? 0, backupError.retryAfterMs ?? 0);
+        throw backupError;
+      }
     }
   }
 }

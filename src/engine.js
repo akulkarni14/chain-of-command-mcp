@@ -79,7 +79,12 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
         retries++;
         outputCorrection = format ? { instruction: 'Return a complete JSON object matching the required schema.', issues: error instanceof z.ZodError ? error.issues.map(i => ({ path: i.path, code: i.code })).slice(0, 20) : [] } : undefined;
         emit('model_retry', { agent: stage, taskId, call: callId, retry: retries, reason: format ? 'invalid_output' : 'transient_provider_error' });
-        if (!format) await bounded(() => delay(250 * 2 ** (retries - 1), undefined, { signal }));
+        if (!format) {
+          const waitMs = Math.max(250 * 2 ** (retries - 1), error.retryAfterMs ?? 0);
+          if (waitMs >= limits.timeoutMs - (Date.now() - started)) throw new BudgetError('Provider rate limit cannot reset before the task deadline. Retry later or provide available provider quota.');
+          emit('model_retry_wait', { agent: stage, taskId, retry: retries, waitMs });
+          await bounded(() => delay(waitMs, undefined, { signal }));
+        }
         continue;
       }
       if (!response.value?.toolRequests) return response.value;
@@ -165,6 +170,11 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, constrainedPlanSchema, false);
       validatePlan(plan, limits.maxAgents); emit('planned', { plan });
       await execute(new Set(plan.tasks.map(t => t.id)));
+      // No semantic reviewer can validate a claim with no source or tool evidence.
+      if (graph.snapshot().length && graph.snapshot().every(c => c.evidence.length === 0)) {
+        graph.review([]);
+        throw new BudgetError('Specialists supplied no evidence. Provide source text or enable retrieval for the required HTTPS hosts; unsupported claims were withheld.');
+      }
       const finalCalls = ablation === 'no_review' ? 1 : 2;
       protectedCalls = ablation === 'no_review' ? 1 : 4;
       for (let round = 0; round < limits.maxMessageRounds; round++) {
