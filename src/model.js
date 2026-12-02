@@ -148,9 +148,7 @@ export class ChatModel {
       body: JSON.stringify({
         model: this.model, max_tokens: maxOutputTokens,
         ...this.requestOptions,
-        ...(this.structuredOutput ? { response_format: formatFallback
-          ? { type: 'json_object' }
-          : { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: strictOnWire, schema: wireSchema } } } : {}),
+        ...(this.structuredOutput && !formatFallback ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: strictOnWire, schema: wireSchema } } } : {}),
         messages: [
           { role: 'system', content: wirePrompt },
           { role: 'user', content: JSON.stringify(context) },
@@ -164,9 +162,11 @@ export class ChatModel {
     // Do not echo provider error bodies: they may contain credentials or prompts.
     if (!response.ok) {
       // Read only a recognized provider code; never retain or log generated text.
-      let invalidGeneration = false;
+      let invalidGeneration = this.structuredOutput && response.status === 400;
       if (response.status === 400) {
-        try { invalidGeneration = (await response.json()).error?.code === 'json_validate_failed'; } catch {}
+        // Consume the body but never retain or log generated text. Groq uses
+        // multiple 400 codes for schema-constrained generation failures.
+        try { await response.json(); } catch {}
       } else await response.body?.cancel().catch(() => {});
       const failure = new ModelError(`Model request failed (HTTP ${response.status})`, { retryable: [408, 429, 500, 502, 503, 504].includes(response.status) });
       failure.format = invalidGeneration;

@@ -127,13 +127,18 @@ test('provider JSON generation rejection uses existing format retry handling', a
  await assert.rejects(model.complete(args), e=>e.format===true && e.code==='MODEL_INVALID_JSON' && !e.message.includes('private'));
 });
 
-test('format correction retry falls back to JSON Object Mode and remains server validated', async () => {
+test('generic structured-output HTTP 400 uses the bounded format fallback', async () => {
+  const model = new GroqModel({ apiKey: 'fixture', fetchImpl: async () => new Response(JSON.stringify({ error: { code: 'invalid_request_error', message: 'private detail' } }), { status: 400 }) });
+  await assert.rejects(model.complete(args), error => error.format === true && error.code === 'MODEL_INVALID_JSON' && !error.message.includes('private'));
+});
+
+test('format correction retry bypasses provider parsing and remains server validated', async () => {
   let body;
   const model = new GroqModel({ apiKey: 'fixture', fetchImpl: async (_, options) => {
     body = JSON.parse(options.body);
     return new Response(JSON.stringify({ choices: [{ message: { content: '{"criteria":["answer"],"tasks":[{"id":"a","role":"researcher","instruction":"answer","dependsOn":[]}]}' } }] }));
   } });
   await model.complete({ ...args, context: { ...args.context, outputCorrection: { instruction: 'Correct JSON' } } });
-  assert.deepEqual(body.response_format, { type: 'json_object' });
+  assert.equal(body.response_format, undefined);
   assert.match(body.messages[0].content, /matching this schema/);
 });

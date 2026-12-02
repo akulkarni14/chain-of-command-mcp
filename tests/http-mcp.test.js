@@ -95,7 +95,7 @@ test('opening another session does not reload or interrupt running jobs', async 
 });
 
 test('Streamable HTTP MCP endpoint supports initialize, discovery and task execution', async t => {
-  const app = await createHttpServer({ model: new DemoModel(), port: 0, host: '127.0.0.1' });
+  const app = await createHttpServer({ model: new DemoModel(), store: memoryStore(), port: 0, host: '127.0.0.1' });
   t.after(() => app.close());
   const health = await fetch(`${app.origin}/health?check=1`);
   assert.equal(health.status, 200);
@@ -116,7 +116,7 @@ test('Streamable HTTP MCP endpoint supports initialize, discovery and task execu
 });
 
 test('public endpoint completes sampling over polling POST streams without a standalone GET stream', async t => {
-  const app = await createSamplingHttpServer({ port: 0, host: '127.0.0.1' });
+  const app = await createSamplingHttpServer({ store: memoryStore(), port: 0, host: '127.0.0.1' });
   t.after(() => app.close());
   const fixture = new DemoModel();
   const client = new Client({ name: 'sampling-client', version: '1.0.0' }, { capabilities: { sampling: {} } });

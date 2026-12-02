@@ -91,6 +91,29 @@ test('one format fallback remains available when provider retries are disabled',
   assert.equal(attempts, 2);
 });
 
+test('malformed planner output falls back to one validated consolidated task', async () => {
+  let plannerAttempts = 0, specialistRan = false;
+  const result = await runTask({ ...demoInput, limits: { maxModelRetries: 0, maxRepairRounds: 0, maxMessageRounds: 0 } }, { complete: async request => {
+    if (request.stage === 'planner') {
+      plannerAttempts++;
+      const error = new ModelError('Provider could not generate the plan JSON', { format: true });
+      error.code = 'MODEL_INVALID_JSON';
+      throw error;
+    }
+    if (request.stage === 'specialist') {
+      specialistRan = true;
+      assert.equal(request.context.task.id, 'task1');
+      return { value: { summary: 'No supported findings.', claims: [], messages: [] } };
+    }
+    throw new Error(`Unexpected stage ${request.stage}`);
+  } });
+  assert.equal(plannerAttempts, 2);
+  assert.equal(specialistRan, true);
+  assert.equal(result.plan.tasks.length, 1);
+  assert.equal(result.events.filter(event => event.stage === 'planner_fallback').length, 1);
+  assert.equal(result.status, 'limited');
+});
+
 test('transient provider errors retry but authentication errors do not', async () => {
   for (const retryable of [true, false]) {
     let attempts = 0;

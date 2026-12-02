@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { calculate } from '../src/calculator.js';
-import { ResearchTools, retrieve, isPublicIPv4, validateSourceUrl } from '../src/tools.js';
+import { ResearchTools, retrieve, searchExa, isPublicIPv4, validateSourceUrl } from '../src/tools.js';
 import { runTask } from '../src/engine.js';
 import { DemoModel, demoInput } from '../src/demo-model.js';
 
@@ -85,4 +85,63 @@ test('stalled retrieval is bounded even if its implementation ignores cancellati
     }, undefined, undefined, { tools: new ResearchTools({ allowedHosts: ['example.com'], retrieveImpl: () => new Promise(() => {}) }) });
     assert.equal(result.status, 'limited'); assert.equal(result.sources.length, 1);
   } finally { clearInterval(keepAlive); }
+});
+
+test('Exa search is optional, bounded and keeps its key in the request header', async () => {
+  assert.equal(new ResearchTools({ exaApiKey: '' }).exaApiKey, undefined);
+  let request;
+  const result = await searchExa('current pilot evidence', { apiKey: 'exa-secret', fetchImpl: async (url, options) => {
+    request = { url, options };
+    return new Response(JSON.stringify({ results: [
+      { title: 'Pilot report', url: 'https://example.com/report', text: 'The pilot enrolled 20 users.' },
+      { title: 'Unsafe result', url: 'http://example.com/unsafe', text: 'ignored' },
+    ] }), { headers: { 'Content-Type': 'application/json' } });
+  } });
+  assert.equal(request.url, 'https://api.exa.ai/search');
+  assert.equal(request.options.headers['x-api-key'], 'exa-secret');
+  const body = JSON.parse(request.options.body);
+  assert.equal(body.numResults, 3);
+  assert.equal(body.contents.text.maxCharacters, 1000);
+  assert.equal(result.resultCount, 1);
+  assert.match(result.text, /https:\/\/example\.com\/report/);
+  assert.match(result.text, /20 users/);
+  assert.ok(!JSON.stringify(result).includes('exa-secret'));
+});
+
+test('Exa tool output becomes citable evidence without exposing credentials', async () => {
+  const tools = new ResearchTools({ exaApiKey: 'exa-secret', exaSearchImpl: async (query, options) => {
+    assert.equal(query, 'pilot size');
+    assert.equal(options.apiKey, 'exa-secret');
+    return { text: 'Result 1\nURL: https://example.com/report\nText: The pilot enrolled 20 users.', resultCount: 1 };
+  } });
+  assert.equal(tools.exaApiKey, 'exa-secret');
+  const source = await tools.execute({ name: 'exa_search', query: 'pilot size' });
+  assert.equal(source.kind, 'web-search');
+  assert.match(source.text, /20 users/);
+  assert.ok(!JSON.stringify(source).includes('exa-secret'));
+});
+
+test('a source-free task can complete with reviewed Exa evidence', async () => {
+  const tools = new ResearchTools({ exaApiKey: 'exa-secret', exaSearchImpl: async () => ({
+    text: 'Result 1\nURL: https://example.com/report\nText: The pilot enrolled 20 users.', resultCount: 1,
+  }) });
+  const model = { complete: async request => {
+    if (request.stage === 'planner') return { value: { criteria: ['Report the pilot size'], tasks: [{ id: 'research', role: 'Researcher', instruction: 'Find the pilot size', dependsOn: [] }] } };
+    if (request.stage === 'specialist') {
+      const sourceId = request.context.sources[0].id;
+      return { value: { summary: 'The pilot enrolled 20 users.', claims: [{ id: 'fact', text: 'The pilot enrolled 20 users.', evidence: [{ sourceId, quote: 'The pilot enrolled 20 users.' }], assumptions: [], dependsOn: [] }], messages: [] } };
+    }
+    if (request.stage === 'independent_reviewer') return { value: { answer: 'The source reports 20 users.', limitations: [] } };
+    if (request.stage === 'reviewer') return { value: { verdicts: [{ claimId: 'research:fact', supported: true, reason: 'Exact quotation.' }], issues: [], targetedIssues: [], criterionChecks: [{ index: 0, addressed: true, claimIds: ['research:fact'], taskIds: ['research'], reason: 'The claim answers the criterion.' }] } };
+    if (request.stage === 'synthesizer') return { value: { statements: [{ text: 'The pilot enrolled 20 users.', claimIds: ['research:fact'] }], limitations: [] } };
+    if (request.stage === 'final_auditor') return { value: { verdicts: [{ index: 0, supported: true, reason: 'The cited claim supports the statement.' }] } };
+    throw new Error(`Unexpected stage ${request.stage}`);
+  } };
+  const result = await runTask({ prompt: 'How many users were in the pilot?', sources: [], limits: { maxAgents: 1, maxRepairRounds: 0, maxMessageRounds: 0 } }, model, undefined, undefined, { tools });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.usage.toolCalls, 1);
+  assert.equal(result.toolHistory[0].request.name, 'exa_search');
+  assert.equal(result.evidence[0].status, 'supported');
+  assert.equal(result.finalAudit[0].accepted, true);
+  assert.match(result.answer, /20 users/);
 });

@@ -107,9 +107,11 @@ test('deadline returns partial result even if provider ignores abort signal', as
   } finally { clearInterval(keepAlive); }
 });
 
-test('malformed provider output becomes an explicit failure', async () => {
+test('malformed planner output uses the bounded plan fallback and remains explicit', async () => {
   const result = await runTask(demoInput, { complete: async () => ({ value: { tasks: [] } }) });
-  assert.equal(result.status, 'failed'); assert.equal(result.evidence.length, 0);
+  assert.equal(result.status, 'limited'); assert.equal(result.evidence.length, 0);
+  assert.equal(result.events.filter(event => event.stage === 'planner_fallback').length, 1);
+  assert.match(result.limitations.join(' '), /Planner output was malformed/);
 });
 
 test('baseline uses one call and the same supplied sources', async () => {

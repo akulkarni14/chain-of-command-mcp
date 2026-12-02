@@ -41,6 +41,24 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
     try { return await Promise.race([operation(), aborted]); }
     finally { signal.removeEventListener('abort', abort); }
   }
+  async function bootstrapWebEvidence() {
+    if (sources.length || !tools.exaApiKey || limits.maxToolCalls < 1 || limits.maxToolRounds < 1) return;
+    const request = { name: 'exa_search', query: `${prompt} supporting evidence`.trim().slice(0, 500) };
+    usage.toolCalls++;
+    emit('web_search', { provider: 'exa', purpose: 'source_bootstrap' });
+    try {
+      const source = await bounded(() => tools.execute(request, signal));
+      if (graph.sources.has(source.id)) throw new Error('Duplicate tool source ID');
+      sources.push(source); graph.sources.set(source.id, source);
+      const record = { stage: 'research_bootstrap', request, source };
+      toolHistory.push(record); emit('tool_completed', record);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const record = { stage: 'research_bootstrap', request, ...errorDetails(error), error: error.message };
+      toolHistory.push(record); emit('tool_failed', record);
+      limitations.push('Automatic web research failed; execution continued with the available sources.');
+    }
+  }
   async function call(stage, originalContext, schema, allowTools = true) {
     const toolResults = [];
     let retries = 0, outputCorrection;
@@ -163,6 +181,7 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
     return failures;
   }
   try {
+    await bootstrapWebEvidence();
     if (mode === 'baseline') {
       let previous;
       for (let pass = 0; pass < input.baselinePasses; pass++) {
@@ -179,7 +198,23 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       const constrainedPlanSchema = planSchema.extend({ tasks: z.array(taskSchema).min(1).max(limits.maxAgents) });
       // Planning does not require a tool round. Sending the plan schema directly lets
       // Groq's strict structured output enforce `tasks.maxItems` at generation time.
-      plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, constrainedPlanSchema, false);
+      try {
+        plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, constrainedPlanSchema, false);
+      } catch (error) {
+        const invalidPlanFormat = error instanceof z.ZodError || (error instanceof ModelError && error.format);
+        if (!invalidPlanFormat) throw error;
+        plan = constrainedPlanSchema.parse({
+          criteria: [prompt],
+          tasks: [{
+            id: 'task1',
+            role: 'Consolidated Research and Analysis Specialist',
+            instruction: `Address every requirement in the user request using the supplied evidence. Combine research, analysis and reporting responsibilities, cite exact supporting text, and state any unsupported point as a limitation. User request: ${prompt.slice(0, 7000)}`,
+            dependsOn: [],
+          }],
+        });
+        limitations.push('Planner output was malformed after bounded correction; a validated consolidated plan preserved the complete user request.');
+        emit('planner_fallback', { reason: 'invalid_output', taskCount: 1 });
+      }
       validatePlan(plan, limits.maxAgents); emit('planned', { plan });
       await execute(new Set(plan.tasks.map(t => t.id)));
       // No semantic reviewer can validate a claim with no source or tool evidence.

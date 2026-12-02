@@ -7,7 +7,8 @@ const configured = Boolean(process.env.MODEL_BASE_URL && process.env.MODEL_NAME)
 const report = {
   node: process.version, modelConfigured: configured,
   apiKeyPresent: Boolean(process.env.MODEL_API_KEY),
-  retrievalEnabled: Boolean(process.env.RESEARCH_ALLOWED_HOSTS?.trim()),
+  retrievalEnabled: Boolean(process.env.RESEARCH_ALLOWED_HOSTS?.trim() || process.env.EXA_API_KEY?.trim()),
+  exaSearchEnabled: Boolean(process.env.EXA_API_KEY?.trim()),
   liveProbeRequested: live,
 };
 try {

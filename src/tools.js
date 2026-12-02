@@ -61,10 +61,47 @@ export async function retrieve(raw, { allowedHosts, signal, resolve = lookup, re
   });
 }
 
+export async function searchExa(query, { apiKey, signal, fetchImpl = fetch }) {
+  if (!apiKey) throw new Error('Exa search is not configured');
+  const response = await fetchImpl('https://api.exa.ai/search', {
+    method: 'POST', signal, redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+    body: JSON.stringify({ query, type: 'auto', numResults: 3, contents: { text: { maxCharacters: 1000 } } }),
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Exa search failed (HTTP ${response.status})`);
+  }
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > 1024 * 1024) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Exa response exceeds 1 MB');
+  }
+  const raw = await response.text();
+  if (raw.length > 1024 * 1024) throw new Error('Exa response exceeds 1 MB');
+  let payload;
+  try { payload = JSON.parse(raw); } catch { throw new Error('Exa returned invalid JSON'); }
+  if (!Array.isArray(payload.results)) throw new Error('Exa returned no result list');
+  const entries = payload.results.slice(0, 3).flatMap((result, index) => {
+    let url;
+    try { url = new URL(result.url); } catch { return []; }
+    if (url.protocol !== 'https:' || url.username || url.password) return [];
+    const content = result.text ?? result.contents?.text ?? (Array.isArray(result.highlights) ? result.highlights.join(' ') : '');
+    if (typeof content !== 'string' || !content.trim()) return [];
+    const title = typeof result.title === 'string' ? result.title.replace(/\s+/g, ' ').trim() : 'Untitled';
+    return [`Result ${index + 1}\nTitle: ${title}\nURL: ${url.href}\nText: ${content.replace(/\s+/g, ' ').trim()}`];
+  });
+  if (!entries.length) throw new Error('Exa returned no readable HTTPS results');
+  return { text: entries.join('\n\n').slice(0, 5000), resultCount: entries.length };
+}
+
 export class ResearchTools {
-  constructor({ allowedHosts = [], retrieveImpl = retrieve } = {}) {
+  constructor({ allowedHosts = [], retrieveImpl = retrieve, exaApiKey = process.env.EXA_API_KEY, exaSearchImpl = searchExa, fetchImpl = fetch } = {}) {
     this.allowedHosts = allowedHosts.map(h => h.trim().toLowerCase()).filter(Boolean);
     this.retrieve = retrieveImpl;
+    this.exaApiKey = exaApiKey || undefined;
+    this.exaSearch = exaSearchImpl;
+    this.fetch = fetchImpl;
   }
   catalog() {
     return [
@@ -78,6 +115,12 @@ export class ResearchTools {
     if (request.name === 'calculate') {
       const value = calculate(request.expression);
       return { id, kind: 'calculation', text: `${request.expression} = ${value}`, expression: request.expression, value };
+    }
+    if (request.name === 'exa_search') {
+      if (!this.exaApiKey) throw new Error('Exa search is not configured');
+      const result = await this.exaSearch(request.query, { apiKey: this.exaApiKey, signal, fetchImpl: this.fetch });
+      if (typeof result.text !== 'string' || !result.text.trim()) throw new Error('Exa returned no readable results');
+      return { ...result, text: result.text.slice(0, 5000), id, kind: 'web-search', query: request.query, retrievedAt: new Date().toISOString() };
     }
     if (request.name !== 'fetch_url') throw new Error('Unknown research tool');
     validateSourceUrl(request.url, this.allowedHosts);
