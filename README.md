@@ -197,3 +197,4 @@ For actual quality evaluation, use held-out cases and independent grades. `npm.c
 Production MCP entry points use Groq for planner, specialist, reviewer, repair, synthesis and final-audit calls. The included Dockerfile is ready for a long-lived Node.js host. The deployed endpoint is `https://chain-of-command-mcp.onrender.com/mcp`.
 
 In Render, configure `GROQ_API_KEY` as a secret environment variable and optionally set `GROQ_MODEL` (default: `openai/gpt-oss-20b`). Set `GROQ_API_KEY_BACKUP` only if you have a second Groq key: it is used only after the primary key receives HTTP 429 (rate limited). Local `.env` values are not uploaded or copied to Render. Optional `GROQ_TIMEOUT_MS` controls the per-request deadline and defaults to 30000 milliseconds. JSON events on stderr report model start, completion, failure, duration, HTTP status and retryability without logging keys, prompts, provider response bodies or model output.
+
