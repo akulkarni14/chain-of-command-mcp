@@ -5,6 +5,7 @@ import { ResearchTools } from './tools.js';
 import { ModelError } from './model.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assessCoverage } from './coverage.js';
+import { errorDetails } from './logging.js';
 
 class BudgetError extends Error {}
 
@@ -72,7 +73,7 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       response.value = parsed;
       emit('model_completed', { agent: stage, taskId, call: callId, durationMs: Date.now() - callStarted, usage: response.usage ?? null });
       } catch (error) {
-        emit('model_failed', { agent: stage, taskId, call: callId, durationMs: Date.now() - callStarted, error: error instanceof z.ZodError ? 'Response did not match the required schema' : error.message });
+        emit('model_failed', { agent: stage, taskId, call: callId, durationMs: Date.now() - callStarted, ...errorDetails(error), error: error instanceof z.ZodError ? 'Response did not match the required schema' : error.message });
         const format = error instanceof z.ZodError || (error instanceof ModelError && error.format);
         if (signal.aborted || retries >= limits.maxModelRetries || (!format && !(error instanceof ModelError && error.retryable))) throw error;
         retries++;

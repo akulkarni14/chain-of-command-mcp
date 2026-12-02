@@ -4,7 +4,7 @@ import { SamplingModel } from '../src/model.js';
 
 test('sampling model sends role prompt and parses client JSON', async () => {
   let request;
-  const model = new SamplingModel({ createMessage: async value => {
+  const model = new SamplingModel({ getClientCapabilities: () => ({ sampling: {} }), createMessage: async value => {
     request = value;
     return { stopReason: 'endTurn', content: { type: 'text', text: '{"answer":"From client"}' } };
   } });
@@ -13,7 +13,7 @@ test('sampling model sends role prompt and parses client JSON', async () => {
   assert.equal(request.maxTokens, 100); assert.match(request.systemPrompt, /baseline agent/);
 });
 
-test('sampling model reports unsupported clients without exposing internals', async () => {
-  const model = new SamplingModel({ createMessage: async () => { throw new Error('private client details'); } });
-  await assert.rejects(() => model.complete({ stage: 'planner', context: {}, schema: '{}', maxOutputTokens: 100 }), /does not support sampling/);
+test('sampling model reports unsupported clients without sending requests', async () => {
+  const model = new SamplingModel({ getClientCapabilities: () => ({}), createMessage: async () => { assert.fail('must not send'); } });
+  await assert.rejects(() => model.complete({ stage: 'planner', context: {}, schema: '{}', maxOutputTokens: 100 }), /did not advertise/);
 });

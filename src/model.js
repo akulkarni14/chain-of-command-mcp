@@ -1,34 +1,106 @@
 ﻿// Provider-neutral adapter for servers implementing the chat completions contract.
 import { systemPrompt } from './prompts.js';
+import { executionContext, logEvent, errorDetails } from './logging.js';
 
 export class ModelError extends Error {
   constructor(message, { retryable = false, format = false } = {}) {
-    super(message); this.retryable = retryable; this.format = format;
+    super(message); this.name = 'ModelError'; this.safeMessage = message; this.retryable = retryable; this.format = format;
   }
 }
 
 export class SamplingModel {
-  constructor(server) { this.server = server; }
+  constructor(server, { requestBound = false, timeoutMs = Number(process.env.SAMPLING_TIMEOUT_MS || 45000) } = {}) {
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw new Error('SAMPLING_TIMEOUT_MS must be between 1 and 300000');
+    this.server = server; this.requestBound = requestBound; this.timeoutMs = timeoutMs;
+    this.pending = new Set(); this.active = new Map(); this.lifecycle = new AbortController();
+  }
   attach(server) { this.server = server; }
+  disconnect() { this.lifecycle.abort(Object.assign(new Error('MCP session disconnected'), { code: -32000 })); }
+  abortRequest(id) {
+    for (const controller of this.active.get(id) ?? []) controller.abort(Object.assign(new Error('MCP response stream disconnected'), { code: -32000 }));
+  }
+  assertSupported() {
+    if (!this.server?.getClientCapabilities()?.sampling) {
+      const error = new ModelError('MCP client did not advertise the sampling capability. Tool discovery alone does not enable model execution.');
+      error.code = 'SAMPLING_UNSUPPORTED'; error.safeMessage = error.message;
+      throw error;
+    }
+  }
+  // Each polling tool call drains only the batch already queued for its task.
+  // All requests settle before the associated tools/call response closes.
+  async pump(taskId, extra) {
+    const batch = [...this.pending].filter(entry => entry.taskId === taskId);
+    await Promise.allSettled(batch.map(entry => {
+      this.pending.delete(entry);
+      return entry.run(extra);
+    }));
+  }
   async complete({ stage, context, schema, maxOutputTokens, signal }) {
-    if (!this.server) throw new Error('MCP sampling model is not attached to a client session');
-    signal?.throwIfAborted();
+    const metadata = { ...executionContext.getStore(), stage };
+    const started = Date.now();
+    const controller = new AbortController();
+    const combined = AbortSignal.any([controller.signal, this.lifecycle.signal, ...(signal ? [signal] : [])]);
+    const timer = setTimeout(() => controller.abort(Object.assign(new Error('Sampling deadline exceeded'), { code: -32001 })), this.timeoutMs);
+    let entry, sentAt;
     let response;
     try {
-      response = await this.server.createMessage({
+      combined.throwIfAborted();
+      this.assertSupported();
+      const params = {
         systemPrompt: systemPrompt(stage, schema),
         messages: [{ role: 'user', content: { type: 'text', text: JSON.stringify(context) } }],
         maxTokens: maxOutputTokens,
-      }, { signal });
-    } catch {
-      signal?.throwIfAborted();
-      throw new ModelError('Connected MCP client does not support sampling or rejected the model request');
-    }
-    if (response.stopReason === 'maxTokens') throw new Error('Model output exceeded the per-call token limit');
-    if (response.content?.type !== 'text') throw new Error('MCP sampling returned no text');
+      };
+      response = await new Promise((resolve, reject) => {
+        const abort = () => reject(combined.reason);
+        combined.addEventListener('abort', abort, { once: true });
+        const finish = fn => value => { combined.removeEventListener('abort', abort); fn(value); };
+        entry = { taskId: metadata.taskId, run: async extra => {
+          if (combined.aborted) return;
+          sentAt = Date.now();
+          const requestController = new AbortController();
+          const active = this.active.get(extra?.requestId) ?? new Set();
+          active.add(requestController); this.active.set(extra?.requestId, active);
+          logEvent('sampling_started', { ...metadata, timeoutMs: this.timeoutMs, requestBound: this.requestBound });
+          try {
+            const requestSignal = AbortSignal.any([combined, requestController.signal, ...(extra?.signal ? [extra.signal] : [])]);
+            let onAbort;
+            const aborted = new Promise((_, fail) => {
+              onAbort = () => fail(requestSignal.reason);
+              requestSignal.addEventListener('abort', onAbort, { once: true });
+              if (requestSignal.aborted) onAbort();
+            });
+            let result;
+            try {
+              requestSignal.throwIfAborted();
+              result = await Promise.race([this.server.createMessage(params, { signal: requestSignal, timeout: this.timeoutMs, ...(extra ? { relatedRequestId: extra.requestId } : {}) }), aborted]);
+            } finally { requestSignal.removeEventListener('abort', onAbort); }
+            finish(resolve)(result);
+          } catch (error) { finish(reject)(error); }
+          finally { active.delete(requestController); if (!active.size) this.active.delete(extra?.requestId); }
+        } };
+        if (this.requestBound) {
+          this.pending.add(entry);
+          logEvent('sampling_queued', { ...metadata, timeoutMs: this.timeoutMs });
+        } else void entry.run();
+      });
+    if (response.stopReason === 'maxTokens') throw new ModelError('Model output exceeded the per-call token limit');
+    if (response.content?.type !== 'text') throw new ModelError('MCP sampling returned no text');
     const json = response.content.text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1');
-    try { return { value: JSON.parse(json), usage: null }; }
-    catch { throw new ModelError('MCP sampling returned invalid JSON', { format: true }); }
+    try {
+      const value = JSON.parse(json);
+      logEvent('sampling_completed', { ...metadata, durationMs: Date.now() - started });
+      return { value, usage: null };
+    }
+    catch (cause) { const error = new ModelError('MCP sampling returned invalid JSON', { format: true }); error.cause = cause; throw error; }
+    } catch (cause) {
+      const reason = combined.aborted ? combined.reason : cause;
+      const category = reason?.code === -32001 ? 'timeout' : this.lifecycle.signal.aborted || reason?.code === -32000 ? 'disconnected' : signal?.aborted || reason?.name === 'AbortError' ? 'cancelled' : cause?.code === 'SAMPLING_UNSUPPORTED' ? 'unsupported' : cause?.format ? 'invalid_response' : 'rejected';
+      logEvent('sampling_failed', { ...metadata, durationMs: Date.now() - started, requestDurationMs: sentAt ? Date.now() - sentAt : 0, phase: sentAt ? 'response' : 'queue', timeoutMs: this.timeoutMs, category, ...errorDetails(reason) }, 'error');
+      const error = new ModelError(`MCP sampling ${category}: ${errorDetails(reason).errorMessage}`, { format: cause?.format });
+      error.name = 'ModelError'; error.cause = cause; error.code = cause?.code ?? reason?.code; error.safeMessage = error.message;
+      throw error;
+    } finally { clearTimeout(timer); if (entry) this.pending.delete(entry); }
   }
 }
 export class ChatModel {

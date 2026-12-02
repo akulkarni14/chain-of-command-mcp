@@ -15,7 +15,7 @@ npm.cmd run evaluate -- --demo
 
 Demos use deterministic fixtures, not a language model. The orchestration demo deliberately reports 25 users against a source saying 20; review repairs that specialist while preserving the other specialist's work. These demos establish control flow, not model quality.
 
-For a live model:
+For the optional local dashboard or evaluation CLI with a separately configured model:
 
 ```powershell
 Copy-Item .env.example .env
@@ -23,27 +23,21 @@ Copy-Item .env.example .env
 npm.cmd start
 ```
 
-Use a chat-completions-compatible endpoint supporting JSON text responses and max_tokens. Provider-specific protocols require an additional adapter. Credentials stay in the server environment. No model credentials are included in this repository.
+Use a chat-completions-compatible endpoint supporting JSON text responses and `max_tokens`. This configuration is not required by the public MCP endpoint, which uses client-side sampling. Credentials stay in the local environment and are never included in this repository.
 
-## Connect an MCP client
+## Connect to the public MCP server
 
-The server communicates over stdio and waits for an MCP client; it does not open a web page. Configure your assistant with the equivalent of:
+The deployed server is available over unauthenticated HTTPS Streamable HTTP at:
 
-```json
-{
-  "mcpServers": {
-    "chain-of-command": {
-      "command": "node",
-      "args": [
-        "--env-file=C:/Users/Somanth/PROJECTS/seed hackathon/.env",
-        "C:/Users/Somanth/PROJECTS/seed hackathon/src/server.js"
-      ]
-    }
-  }
-}
+```text
+https://chain-of-command-mcp.onrender.com/mcp
 ```
 
-Adapt paths to your machine. Integration follows the [official MCP SDK documentation](https://ts.sdk.modelcontextprotocol.io/server).
+Add that URL as a remote MCP server in an MCP-compatible assistant. No local Node.js process, local path, API key, or password is required. The server handles MCP transport, sessions, task orchestration and persistence; the connected assistant supplies model sampling.
+
+After calling `submit_task`, repeatedly call `get_task_progress` or `get_task_result` until the task completes. These polling requests carry the sampling exchange on their response stream.
+
+For the MCP protocol details, see the [official MCP SDK documentation](https://ts.sdk.modelcontextprotocol.io/server).
 
 | Tool | Purpose |
 | --- | --- |
@@ -200,4 +194,6 @@ The ZIP includes the source, interface, examples, tests, setup documentation and
 
 For actual quality evaluation, use held-out cases and independent grades. `npm.cmd run start:http` serves an unauthenticated Streamable HTTP MCP endpoint at `/mcp` with session-based POST/GET/DELETE transport. It binds to `0.0.0.0` by default; set `PORT` and `HOST` as needed. `/health` reports transport, authentication, and model mode without exposing secrets.
 
-The default model mode is MCP client sampling, so the hosted server does not need an API key when the connected client supports MCP sampling. You may instead configure `MODEL_BASE_URL`, `MODEL_NAME`, and optional `MODEL_API_KEY` privately on the host. The included Dockerfile is ready for a long-lived Node.js host. A hosting provider must still supply the public HTTPS address; after deployment, give judges `https://YOUR-HOST/mcp`. The local dashboard is separate and does not fulfill the public endpoint requirement.
+Production MCP entry points use client sampling exclusively and ignore model-provider environment settings. The connected client must advertise `sampling` during initialization; successful tool discovery does not prove sampling support. After `submit_task`, repeatedly call `get_task_progress` or `get_task_result`: each poll processes the currently queued sampling batch on its own POST response stream. No standalone GET stream is required. The included Dockerfile is ready for a long-lived Node.js host. A hosting provider must still supply the public HTTPS address; after deployment, give judges `https://YOUR-HOST/mcp`.
+
+Sampling has a 45-second queue-plus-response deadline by default (`SAMPLING_TIMEOUT_MS`). This is explicit and separate from the overall task deadline. Increase it only with client/tool-call timeouts configured accordingly. JSON events on stderr are visible in Render runtime logs, including `session_initialized` (`samplingSupported`), `sampling_queued`, `sampling_started`, `sampling_completed`, `sampling_failed`, task stages and recovery. Failure events identify the task, stage, queue/response phase, elapsed time, error name and protocol code. Original exceptions remain available as `cause`; arbitrary client error messages, error data, prompts and model output are not logged because they can contain private data.

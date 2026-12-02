@@ -1,5 +1,6 @@
 ﻿import { mkdirSync, writeFileSync, renameSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { logEvent, errorDetails } from './logging.js';
 
 export class JobStore {
   constructor(directory, { maxRecords = 100 } = {}) {
@@ -23,11 +24,12 @@ export class JobStore {
       try {
         job = JSON.parse(readFileSync(join(this.directory, file), 'utf8'));
         if (`${job.id}.json` !== file || !Array.isArray(job.progress) || typeof job.createdAt !== 'string') throw new Error('Invalid record');
-      } catch {
+      } catch (error) {
         // Preserve damaged files for inspection rather than silently deleting them.
-        console.error(`Skipping unreadable task record: ${file}`); continue;
+        logEvent('task_recovery_failed', errorDetails(error), 'error'); continue;
       }
       if (job.status === 'running') {
+        logEvent('task_recovered', { taskId: job.id, status: 'interrupted', reason: 'server_restart' });
         job.status = 'interrupted';
         job.result = { status: 'interrupted', answer: 'Task interrupted by a server restart.', limitations: ['Resubmit to run again; interrupted model calls are not replayed.'], events: job.progress };
         this.save(job);
