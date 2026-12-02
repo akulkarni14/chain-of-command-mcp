@@ -192,6 +192,7 @@ Create a source release using the Windows tar utility (or bsdtar on other platfo
 npm.cmd run package
 ```
 
+
 The ZIP includes the source, interface, examples, tests, setup documentation and dependency lockfile. It excludes installed dependencies, model credentials, task history and evaluation records. Extract it on a machine with Node.js 22 or newer, run npm.cmd ci, and use the commands above. Replace example paths in examples/mcp-config.json before configuring an MCP client yourself.
 
 For actual quality evaluation, use held-out cases and independent grades. `npm.cmd run start:http` serves an unauthenticated Streamable HTTP MCP endpoint at `/mcp` with session-based POST/GET/DELETE transport. It binds to `0.0.0.0` by default; set `PORT` and `HOST` as needed. `/health` reports transport, authentication, and model mode without exposing secrets.
