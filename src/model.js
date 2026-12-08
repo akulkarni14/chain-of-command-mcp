@@ -222,6 +222,11 @@ export class ChatModel {
     schema = synthesis.schema;
     // Keep the structured contract on correction attempts; validate again in the engine.
     const strictOnWire = this.strictStructuredOutput;
+    // Groq can reject a valid request when constrained generation fails inside
+    // the provider. On the engine's format correction, use JSON-object mode as
+    // a transport fallback; the complete schema is still validated by Zod in
+    // engine.js before any finding is accepted.
+    const groqFormatFallback = this.provider === 'groq' && Boolean(context?.outputCorrection);
     // Strict output requires an object root; nest tool unions only on the wire.
     // Groq rejects JSON Schema's URI format. Zod still validates URLs in the engine.
     const responseSchema = this.structuredOutput ? JSON.parse(schema, (key, value) => {
@@ -275,7 +280,7 @@ export class ChatModel {
       options: { num_ctx: 8192, ...this.requestOptions, num_predict: maxOutputTokens },
     } : {
       model: this.model, max_tokens: maxOutputTokens, ...this.requestOptions,
-      ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: strictOnWire, schema: wireSchema } } } : {}),
+      ...(this.structuredOutput ? { response_format: groqFormatFallback ? { type: 'json_object' } : { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: strictOnWire, schema: wireSchema } } } : {}),
       messages,
     };
     const endpoint = nativeOllama ? this.url.replace(/\/(?:v1\/)?chat\/completions$/, '/api/chat') : this.url;

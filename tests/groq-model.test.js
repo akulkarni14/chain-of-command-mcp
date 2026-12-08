@@ -149,13 +149,13 @@ test('generic HTTP 400 is not mislabeled as invalid JSON', async () => {
   await assert.rejects(model.complete(args), error => error.format === false && error.code === 'HTTP_400' && !error.message.includes('private'));
 });
 
-test('format correction retains strict structured output', async () => {
+test('format correction falls back to JSON object mode while engine validation remains active', async () => {
   let body;
   const model = new GroqModel({ apiKey: 'fixture', fetchImpl: async (_, options) => {
     body = JSON.parse(options.body);
     return new Response(JSON.stringify({ choices: [{ message: { content: '{"criteria":["answer"],"tasks":[{"id":"a","role":"researcher","instruction":"answer","dependsOn":[]}]}' } }] }));
   } });
   await model.complete({ ...args, context: { ...args.context, outputCorrection: { instruction: 'Correct JSON' } } });
-  assert.equal(body.response_format.json_schema.strict, true);
+  assert.deepEqual(body.response_format, { type: 'json_object' });
   assert.match(body.messages[0].content, /matching this schema/);
 });
