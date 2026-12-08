@@ -1,0 +1,9 @@
+{
+  "prompt": "Prepare a launch decision for an AI-powered job recommendation MVP. Compare both options against the deadline and monthly budget, recommend one for the first release, and state a condition for reconsidering the other later. Use the supplied planning estimates, not invented measurements. Label recommendations as assessments. Be concise.",
+  "sources": [
+    {"id":"brief","text":"Hypothetical project planning brief: The first release must be ready within 14 days. Its recurring infrastructure budget is at most 200 dollars per month. The team wants exact skill matching at launch; semantic matching is a desirable later enhancement."},
+    {"id":"option_a","text":"Hypothetical engineering estimate: Option A is a BM25-only pilot with exact skill matching. The estimated delivery time is 7 days and recurring infrastructure cost is 150 dollars per month. This option does not include semantic matching. These are planning estimates, not measured production outcomes."},
+    {"id":"option_b","text":"Hypothetical engineering estimate: Option B is a hybrid pilot combining exact skill matching with semantic matching. The estimated delivery time is 21 days and recurring infrastructure cost is 350 dollars per month. It requires an embedding model, a vector index, and a ranking fusion step. These are planning estimates, not measured production outcomes."}
+  ],
+  "limits": {"maxAgents":2,"maxCalls":12,"maxOutputTokens":1500,"maxTotalOutputTokens":18000,"timeoutMs":180000,"maxRepairRounds":0,"maxMessageRounds":0,"maxToolCalls":0,"maxToolRounds":0,"maxModelRetries":0}
+}

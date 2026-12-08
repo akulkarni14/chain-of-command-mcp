@@ -2,6 +2,102 @@
 import { systemPrompt } from './prompts.js';
 import { executionContext, logEvent, errorDetails } from './logging.js';
 
+// Local models select exact excerpts instead of spending tokens copying them.
+// Claims remain model-written and still require semantic review in the engine.
+function excerptContract(context, schema) {
+  const contract = JSON.parse(schema);
+  const finding = contract.properties?.claims ? contract : contract.anyOf?.find(branch => branch.properties?.claims);
+  if (!finding || !context.sources?.length) return { context, schema };
+  const excerpts = new Map();
+  const sources = context.sources.map(({ text, ...source }) => ({ ...source, excerpts: (text.match(/[^\r\n]+/g) ?? []).flatMap(line => {
+    const parts = [];
+    for (let start = 0; start < line.length;) {
+      let end = Math.min(start + 600, line.length);
+      if (end < line.length) { const space = line.lastIndexOf(' ', end); if (space > start) end = space; }
+      const quote = line.slice(start, end).trim();
+      start = end;
+      if (!quote) continue;
+      const id = `e${excerpts.size + 1}`;
+      excerpts.set(id, { sourceId: source.id, quote });
+      parts.push({ id, text: quote });
+    }
+    return parts;
+  }) }));
+  if (!excerpts.size) return { context, schema };
+  finding.properties.claims.items.properties.evidence = { type: 'array', items: { type: 'string', enum: [...excerpts.keys()] }, minItems: 1, maxItems: 20 };
+  const extractiveResearch = context.crewAgent?.id === 'research';
+  const claimsOnlyAnalysis = context.crewAgent?.id === 'analysis';
+  let researchSlots = [];
+  if (extractiveResearch) {
+    const maxClaims = finding.properties.claims.maxItems ?? 4;
+    const item = finding.properties.claims.items;
+    for (const key of ['text', 'kind', 'assumptions', 'dependsOn']) delete item.properties[key];
+    item.required = ['id', 'evidence'];
+    item.properties.evidence.maxItems = 1;
+    if (sources.length <= maxClaims) {
+      researchSlots = sources.map((source, index) => ({ key: source.id, id: `premise${index + 1}`, excerpts: source.excerpts.map(excerpt => excerpt.id) }));
+      finding.properties.claims = {
+        type: 'object', required: researchSlots.map(slot => slot.key), additionalProperties: false,
+        properties: Object.fromEntries(researchSlots.map(slot => [slot.key, slot.excerpts.length ? { anyOf: [{ type: 'string', enum: slot.excerpts }, { type: 'null' }] } : { type: 'null' }])),
+      };
+    }
+  }
+  if (claimsOnlyAnalysis) {
+    delete finding.properties.summary;
+    finding.required = (finding.required ?? []).filter(key => key !== 'summary');
+  }
+  return { context: { ...context, sources }, schema: JSON.stringify(contract), excerpts, extractiveResearch, researchSlots, claimsOnlyAnalysis };
+}
+
+// Fixed object slots prevent duplicated or omitted review IDs in small models.
+// Only the representation changes: every verdict is still supplied by the model.
+function indexedReviewContract(stage, context, schema) {
+  const contract = JSON.parse(schema), fields = [];
+  const indexField = (field, keyName, keys) => {
+    const items = contract.properties?.[field]?.items;
+    if (!items || !keys.length) return;
+    const entry = structuredClone(items);
+    delete entry.properties[keyName];
+    entry.required = (entry.required ?? []).filter(key => key !== keyName);
+    const definition = `coc_indexed_${field}`;
+    contract.$defs = { ...contract.$defs, [definition]: entry };
+    contract.properties[field] = { type: 'object', properties: Object.fromEntries(keys.map(key => [key, { $ref: `#/$defs/${definition}`, ...(field === 'criterionChecks' ? { description: `Acceptance criterion ${key}: ${context.criteria[Number(key)]}` } : {}) }])), required: keys, additionalProperties: false };
+    fields.push({ field, keyName, keys });
+  };
+  if (stage === 'reviewer') {
+    indexField('verdicts', 'claimId', (context.claims ?? []).map(claim => claim.id));
+    indexField('criterionChecks', 'index', (context.criteria ?? []).map((_, index) => String(index)));
+  } else if (stage === 'final_auditor') {
+    indexField('verdicts', 'index', (context.statements ?? []).map((_, index) => String(index)));
+  }
+  return { schema: fields.length ? JSON.stringify(contract) : schema, fields };
+}
+
+// Preserve the reviewer's citation mapping through synthesis. The model writes
+// each statement or abstains; final audit still decides whether it is supported.
+function criterionSynthesisContract(context, schema) {
+  const contract = JSON.parse(schema);
+  const item = contract.properties?.statements?.items;
+  const coverage = context.coverage?.filter(row => row.status === 'covered');
+  if (!item || !coverage?.length) return { schema, slots: [] };
+  const supported = new Set((context.claims ?? []).filter(claim => claim.status === 'supported').map(claim => claim.id));
+  if (coverage.some(row => !row.claimIds.length || row.claimIds.some(id => !supported.has(id))))
+    throw new ModelError('Synthesis coverage contains an unsupported reference');
+  const entry = structuredClone(item);
+  delete entry.properties.claimIds;
+  entry.required = entry.required.filter(key => key !== 'claimIds');
+  const slots = coverage.map(row => ({ key: String(row.index), claimIds: [...row.claimIds], criterion: row.criterion }));
+  contract.$defs = { ...contract.$defs, coc_statement: entry };
+  contract.properties.statements = {
+    type: 'object', additionalProperties: false, required: slots.map(slot => slot.key),
+    properties: Object.fromEntries(slots.map(slot => [slot.key, {
+      description: `Answer this criterion: ${slot.criterion}. Use only these reviewed claims: ${slot.claimIds.join(', ')}. Return null if you cannot preserve their meaning and qualifiers.`,
+      anyOf: [{ $ref: '#/$defs/coc_statement' }, { type: 'null' }],
+    }])),
+  };
+  return { schema: JSON.stringify(contract), slots };
+}
+
 export class ModelError extends Error {
   constructor(message, { retryable = false, format = false } = {}) {
     super(message); this.name = 'ModelError'; this.safeMessage = message; this.retryable = retryable; this.format = format;
@@ -104,7 +200,7 @@ export class SamplingModel {
   }
 }
 export class ChatModel {
-  constructor({ baseUrl, model, apiKey = '', fetchImpl = fetch, timeoutMs = 30000, provider = 'compatible', requestOptions = {}, structuredOutput = false, strictStructuredOutput = false }) {
+  constructor({ baseUrl, model, apiKey = '', fetchImpl = fetch, timeoutMs = 30000, provider = 'compatible', requestOptions = {}, structuredOutput = false, strictStructuredOutput = false, ollamaFormat = 'schema' }) {
     if (!baseUrl || !model) throw new Error('Set MODEL_BASE_URL and MODEL_NAME in .env');
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw new Error('Model timeout must be between 1 and 300000 milliseconds');
     const url = new URL(baseUrl);
@@ -112,22 +208,45 @@ export class ChatModel {
     if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Remote model endpoints require HTTPS');
     this.url = baseUrl.replace(/\/$/, '') + '/chat/completions';
     this.model = model; this.apiKey = apiKey; this.fetch = fetchImpl; this.timeoutMs = timeoutMs; this.provider = provider; this.requestOptions = requestOptions; this.structuredOutput = structuredOutput; this.strictStructuredOutput = strictStructuredOutput;
+    this.accountsRequests = true;
+    if (!['json', 'schema'].includes(ollamaFormat)) throw new Error('ollamaFormat must be json or schema');
+    this.ollamaFormat = ollamaFormat;
   }
-  async complete({ stage, context, schema, maxOutputTokens, signal }, { apiKey = this.apiKey } = {}) {
-    // If strict generation itself failed, use JSON Object Mode for the existing
-    // bounded format retry. The engine still validates the result with Zod.
-    const formatFallback = this.structuredOutput && Boolean(context?.outputCorrection);
-    const strictOnWire = this.strictStructuredOutput && !formatFallback;
+  async complete({ stage, context, schema, maxOutputTokens, signal, beforeRequest }, { apiKey = this.apiKey } = {}) {
+    const compact = this.provider === 'ollama' && stage === 'specialist' ? excerptContract(context, schema) : { context, schema };
+    context = compact.context;
+    schema = compact.schema;
+    const indexed = this.provider === 'ollama' ? indexedReviewContract(stage, context, schema) : { schema, fields: [] };
+    schema = indexed.schema;
+    const synthesis = this.provider === 'ollama' && stage === 'synthesizer' ? criterionSynthesisContract(context, schema) : { schema, slots: [] };
+    schema = synthesis.schema;
+    // Keep the structured contract on correction attempts; validate again in the engine.
+    const strictOnWire = this.strictStructuredOutput;
     // Strict output requires an object root; nest tool unions only on the wire.
     // Groq rejects JSON Schema's URI format. Zod still validates URLs in the engine.
-    const responseSchema = this.structuredOutput ? JSON.parse(schema, (key, value) =>
-      strictOnWire && key === 'format' && value === 'uri' ? undefined : value) : undefined;
+    const responseSchema = this.structuredOutput ? JSON.parse(schema, (key, value) => {
+      if (strictOnWire && key === 'format' && value === 'uri') return undefined;
+      // Ollama compiles length ceilings into grammar repetitions. Large text
+      // limits can crash its runner; the engine still validates the full schema.
+      if (this.provider === 'ollama' && (key === 'pattern' || (['maxLength', 'minLength'].includes(key) && value > 256) || (['maxItems', 'minItems'].includes(key) && value > 12))) return undefined;
+      return value;
+    }) : undefined;
     const wrapped = strictOnWire && Array.isArray(responseSchema?.anyOf);
     const wireSchema = wrapped ? {
       type: 'object', properties: { result: responseSchema },
       required: ['result'], additionalProperties: false,
     } : responseSchema;
-    const wirePrompt = systemPrompt(stage, schema) + (wrapped
+    const normalize = node => {
+      if (!node || typeof node !== 'object') return;
+      if (node.properties) { node.required = Object.keys(node.properties); node.additionalProperties = false; }
+      delete node.default;
+      for (const value of Object.values(node)) if (Array.isArray(value)) value.forEach(normalize); else normalize(value);
+    };
+    if (strictOnWire) normalize(wireSchema);
+    const localGuidance = this.provider === 'ollama' ? ` Keep the response concise enough to finish within ${maxOutputTokens} tokens. Do not repeat the task or source documents in summaries. Planner: obey maxAgents, combining related responsibilities if needed. Specialist: use 2-4 substantial claims with evidence; include a brief summary only if the schema has that field. Answer the task; do not restate instructions as claims. Claims derived directly from sources have dependsOn: []; claim dependencies must use existing taskId:claimId references, never bare task IDs. Reviewer and auditor: use short reasons but assess every item.` : '';
+    const requiredKeys = responseSchema?.required;
+    const roleGuidance = context.crewAgent?.responsibility ? ` Persistent role responsibility: ${context.crewAgent.responsibility} Assessments must cite source evidence just like facts, including sources for the user's constraints. Source-backed premises are not assumptions. Claims with unresolved assumptions cannot be released: omit them and explain missing evidence in summary. For bounded recommendations, state explicit decision conditions in the assessment text and return assumptions: []. Do not copy a prior finding as your answer.` : '';
+    const wirePrompt = roleGuidance + systemPrompt(stage, schema) + localGuidance + (this.provider === 'ollama' && requiredKeys ? ` Your answer MUST contain these top-level fields: ${requiredKeys.join(', ')}. Populate every field, including criteria for a plan. Return answer data, never schema definitions.` : '') + (compact.researchSlots?.length ? ' Research transport: claims is an object keyed by source ID. Independently consider every source; select one relevant excerpt ID from that source or null if irrelevant. The application copies the selected excerpt verbatim as a premise with a stable ID. Do not generate claim text or recommendations; Analysis interprets the premises.' : compact.extractiveResearch ? ' Research transport: select relevant factual excerpts covering every alternative and constraint. Each claim contains only id and evidence with exactly one excerpt ID. The application copies that excerpt verbatim as the premise; do not generate claim text or recommendations. Analysis will interpret the selected premises.' : compact.excerpts ? ' Transport rule: each claim.evidence is an array of excerpt IDs (e1, e2, etc.) selected from sources. The application expands those IDs to the exact source quotations before review. Cite all excerpts needed to support the entire claim. Do not copy quotation text into evidence. For directly source-backed claims use dependsOn: []; other dependencies must be full IDs of previously established claims from other tasks, never local IDs.' : '') + (wrapped
       ? ' For transport, wrap the chosen response in a single object with the required key "result". Return {"result": <the chosen response>}.' : '');
     let response; const started = Date.now(); const timeout = AbortSignal.timeout(this.timeoutMs);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -142,18 +261,28 @@ export class ChatModel {
       const failure = new ModelError('Model connection interrupted', { retryable: ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code) });
       failure.cause = error; failure.code = typeof code === 'string' ? code : undefined; return failure;
     };
-    try { response = await this.fetch(this.url, {
+    beforeRequest?.();
+    const nativeOllama = this.provider === 'ollama';
+    const messages = [
+      { role: 'system', content: wirePrompt },
+      { role: 'user', content: JSON.stringify(nativeOllama ? { ...context, responseInstruction: 'Return a populated answer object conforming to the contract, NOT the JSON Schema itself. Do not output $schema, properties, or type definitions.' + (context.crewAgent?.responsibility ? ` Your current assignment: ${context.task?.instruction ?? ''}. Your responsibility: ${context.crewAgent.responsibility} Write your own finding for this role; dependency findings are evidence to examine, not an answer template to copy.` : '') } : context) },
+    ];
+    const body = nativeOllama ? {
+      model: this.model, stream: false, messages,
+      // Some native runners crash compiling large schema grammars. JSON mode
+      // keeps syntax constrained; the engine still validates the full contract.
+      ...(this.structuredOutput ? { format: this.ollamaFormat === 'schema' ? wireSchema : 'json' } : {}),
+      options: { num_ctx: 8192, ...this.requestOptions, num_predict: maxOutputTokens },
+    } : {
+      model: this.model, max_tokens: maxOutputTokens, ...this.requestOptions,
+      ...(this.structuredOutput ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: strictOnWire, schema: wireSchema } } } : {}),
+      messages,
+    };
+    const endpoint = nativeOllama ? this.url.replace(/\/(?:v1\/)?chat\/completions$/, '/api/chat') : this.url;
+    try { response = await this.fetch(endpoint, {
       method: 'POST', signal: requestSignal, redirect: 'error',
       headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
-      body: JSON.stringify({
-        model: this.model, max_tokens: maxOutputTokens,
-        ...this.requestOptions,
-        ...(this.structuredOutput && !formatFallback ? { response_format: { type: 'json_schema', json_schema: { name: 'chain_of_command_result', strict: strictOnWire, schema: wireSchema } } } : {}),
-        messages: [
-          { role: 'system', content: wirePrompt },
-          { role: 'user', content: JSON.stringify(context) },
-        ],
-      }),
+      body: JSON.stringify(body),
     }); } catch (error) {
       const failure = transportError(error);
       logEvent('model_request_failed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, timeoutMs: this.timeoutMs, ...errorDetails(failure) }, 'error');
@@ -162,11 +291,11 @@ export class ChatModel {
     // Do not echo provider error bodies: they may contain credentials or prompts.
     if (!response.ok) {
       // Read only a recognized provider code; never retain or log generated text.
-      let invalidGeneration = this.structuredOutput && response.status === 400;
+      let invalidGeneration = false;
       if (response.status === 400) {
         // Consume the body but never retain or log generated text. Groq uses
         // multiple 400 codes for schema-constrained generation failures.
-        try { await response.json(); } catch {}
+        try { invalidGeneration = ['json_validate_failed', 'output_parse_failed'].includes((await response.json()).error?.code); } catch {}
       } else await response.body?.cancel().catch(() => {});
       const failure = new ModelError(`Model request failed (HTTP ${response.status})`, { retryable: [408, 429, 500, 502, 503, 504].includes(response.status) });
       failure.format = invalidGeneration;
@@ -186,7 +315,21 @@ export class ChatModel {
       if (error instanceof SyntaxError) throw new ModelError('Model returned an invalid response envelope', { retryable: true });
       throw transportError(error);
     }
-    if (data.choices?.[0]?.finish_reason === 'length') throw new Error('Model output exceeded the per-call token limit');
+    if (nativeOllama && data.prompt_eval_count >= body.options.num_ctx) {
+      const failure = new ModelError('Ollama filled its input context window; refusing a potentially truncated prompt. Increase num_ctx or reduce the supplied context.');
+      failure.code = 'MODEL_CONTEXT_TRUNCATED';
+      throw failure;
+    }
+    if (nativeOllama) data = {
+      choices: [{ finish_reason: data.done_reason, message: data.message }],
+      usage: { prompt_tokens: data.prompt_eval_count ?? 0, completion_tokens: data.eval_count ?? 0, total_tokens: (data.prompt_eval_count ?? 0) + (data.eval_count ?? 0) },
+    };
+    if (data.choices?.[0]?.finish_reason === 'length') {
+      const failure = new ModelError('Model output exceeded the per-call token limit; return fewer, shorter claims and quotations', { format: true });
+      failure.code = 'MODEL_OUTPUT_TRUNCATED';
+      logEvent('model_request_failed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, ...errorDetails(failure) }, 'error');
+      throw failure;
+    }
     const content = data.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new Error('Model returned no text');
     const json = content.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, '$1');
@@ -195,7 +338,49 @@ export class ChatModel {
       if (wrapped && (!parsed || typeof parsed !== 'object' || !Object.hasOwn(parsed, 'result'))) {
         throw new ModelError('Model returned an invalid structured response envelope', { format: true });
       }
-      const result = { value: wrapped ? parsed.result : parsed, usage: data.usage ?? null };
+      const value = wrapped ? parsed.result : parsed;
+      if (compact.researchSlots?.length && !value?.toolRequests) {
+        const entries = value?.claims;
+        if (!entries || Array.isArray(entries) || Object.keys(entries).length !== compact.researchSlots.length || compact.researchSlots.some(slot => !Object.hasOwn(entries, slot.key)))
+          throw new ModelError('Research omitted a required source slot', { format: true });
+        value.claims = compact.researchSlots.flatMap(slot => {
+          const selected = entries[slot.key];
+          if (selected === null) return [];
+          if (!slot.excerpts.includes(selected)) throw new ModelError('Research selected an excerpt from the wrong source', { format: true });
+          return [{ id: slot.id, evidence: [selected] }];
+        });
+      }
+      if (synthesis.slots.length) {
+        const entries = value?.statements;
+        if (!entries || Array.isArray(entries) || Object.keys(entries).length !== synthesis.slots.length || synthesis.slots.some(slot => !Object.hasOwn(entries, slot.key)))
+          throw new ModelError('Synthesis omitted a required criterion slot', { format: true });
+        value.statements = synthesis.slots.flatMap(slot => {
+          const statement = entries[slot.key];
+          if (statement === null) return [];
+          if (!statement || Object.keys(statement).some(key => key !== 'text')) throw new ModelError('Invalid criterion statement', { format: true });
+          return [{ ...statement, claimIds: slot.claimIds }];
+        });
+      }
+      if (compact.claimsOnlyAnalysis && Array.isArray(value?.claims)) {
+        if (Object.hasOwn(value, 'summary')) throw new ModelError('Analysis conclusions belong in auditable claims, not an internal summary', { format: true });
+        value.summary = '';
+      }
+      for (const { field, keyName, keys } of indexed.fields) {
+        const entries = value?.[field];
+        if (!entries || Array.isArray(entries) || Object.keys(entries).length !== keys.length || keys.some(key => !Object.hasOwn(entries, key)))
+          throw new ModelError('Model omitted or changed a required review slot', { format: true });
+        value[field] = keys.map(key => ({ ...entries[key], [keyName]: keyName === 'index' ? Number(key) : key }));
+      }
+      if (compact.excerpts && Array.isArray(value?.claims)) {
+        for (const claim of value.claims) {
+          if (!Array.isArray(claim.evidence) || claim.evidence.some(id => !compact.excerpts.has(id))) throw new ModelError('Model returned an unknown evidence excerpt', { format: true });
+          if (compact.extractiveResearch && (claim.evidence.length !== 1 || Object.keys(claim).some(key => !['id', 'evidence'].includes(key))))
+            throw new ModelError('Research must select one verbatim premise per claim', { format: true });
+          claim.evidence = claim.evidence.map(id => ({ ...compact.excerpts.get(id) }));
+          if (compact.extractiveResearch) Object.assign(claim, { text: claim.evidence[0].quote, kind: 'fact', assumptions: [], dependsOn: [] });
+        }
+      }
+      const result = { value, usage: data.usage ?? null };
       logEvent('model_request_completed', { stage, provider: this.provider, model: this.model, durationMs: Date.now() - started, usage: data.usage ?? null });
       return result;
     }
@@ -208,24 +393,31 @@ export class ChatModel {
 }
 
 export class GroqModel extends ChatModel {
-  constructor({ apiKey = process.env.GROQ_API_KEY ?? process.env.groq_api_key, backupApiKey = process.env.GROQ_API_KEY_BACKUP ?? process.env.groq_api_key_backup, model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b', fetchImpl = fetch, timeoutMs = Number(process.env.GROQ_TIMEOUT_MS || 30000) } = {}) {
+  constructor({ apiKey = process.env.GROQ_API_KEY ?? process.env.groq_api_key, backupApiKey = process.env.GROQ_API_KEY_BACKUP ?? process.env.groq_api_key_backup, backupApiKey2 = process.env.GROQ_API_KEY_BACKUP_2 ?? process.env.groq_api_key_backup_2, model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b', fetchImpl = fetch, timeoutMs = Number(process.env.GROQ_TIMEOUT_MS || 30000) } = {}) {
     if (!apiKey) throw new Error('Set GROQ_API_KEY in the server environment');
     super({
       baseUrl: 'https://api.groq.com/openai/v1', model, apiKey, fetchImpl, timeoutMs, provider: 'groq',
       requestOptions: { reasoning_effort: 'low', include_reasoning: false }, structuredOutput: true, strictStructuredOutput: true,
     });
     this.backupApiKey = backupApiKey && backupApiKey !== apiKey ? backupApiKey : undefined;
+    this.backupApiKey2 = backupApiKey2 && ![apiKey, this.backupApiKey].includes(backupApiKey2) ? backupApiKey2 : undefined;
+    this.preferCompact = true;
+    this.cooldowns = new Map();
   }
   async complete(request) {
-    try { return await super.complete(request, { apiKey: this.apiKey, credential: 'primary' }); }
-    catch (error) {
-      if (!this.backupApiKey || error?.code !== 'HTTP_429') throw error;
-      logEvent('model_backup_key_used', { stage: request.stage, provider: 'groq', model: this.model, reason: 'primary_rate_limited' }, 'warn');
-      try { return await super.complete(request, { apiKey: this.backupApiKey }); }
-      catch (backupError) {
-        if (backupError?.code === 'HTTP_429') backupError.retryAfterMs = Math.max(error.retryAfterMs ?? 0, backupError.retryAfterMs ?? 0);
-        throw backupError;
+    const keys = [this.apiKey, this.backupApiKey, this.backupApiKey2].filter(Boolean);
+    for (const [index, key] of keys.entries()) {
+      if ((this.cooldowns.get(key) ?? 0) > Date.now()) continue;
+      if (index > 0) logEvent('model_backup_key_used', { stage: request.stage, provider: 'groq', model: this.model, backupIndex: index, reason: 'previous_key_rate_limited' }, 'warn');
+      try { return await super.complete(request, { apiKey: key }); }
+      catch (error) {
+        if (error?.code !== 'HTTP_429') throw error;
+        this.cooldowns.set(key, Date.now() + Math.max(1000, error.retryAfterMs ?? 1000));
       }
     }
+    const failure = new ModelError('Model quota is temporarily exhausted', { retryable: true });
+    failure.code = 'HTTP_429';
+    failure.retryAfterMs = Math.max(0, Math.min(...keys.map(key => this.cooldowns.get(key) ?? 0)) - Date.now());
+    throw failure;
   }
 }

@@ -11,6 +11,8 @@
     "start:http": "node --env-file-if-exists=.env src/http-server.js",
     "demo": "node src/demo.js",
     "test": "node --test",
+    "test:ollama": "node scripts/verify-ollama.mjs",
+    "test:ollama:team": "node scripts/verify-ollama-team.mjs",
     "evaluate": "node --env-file-if-exists=.env src/evaluate-cli.js",
     "dashboard": "node --env-file-if-exists=.env src/dashboard.js",
     "dashboard:demo": "node src/dashboard.js --demo",

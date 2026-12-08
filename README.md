@@ -2,29 +2,6 @@
 
 A backend for the accompanying abstract: a lead plans a team, specialists work in parallel, reviewers challenge claims, and failed findings trigger selective repair. Version 0.5 adds budget reservations for finalization, targeted requirement repair, stalled-repair detection, transport recovery and paired benchmark reporting.
 
-## Run
-
-Requires Node.js 22 or newer.
-
-```powershell
-npm.cmd install
-npm.cmd test
-npm.cmd run demo
-npm.cmd run evaluate -- --demo
-```
-
-Demos use deterministic fixtures, not a language model. The orchestration demo deliberately reports 25 users against a source saying 20; review repairs that specialist while preserving the other specialist's work. These demos establish control flow, not model quality.
-
-For live agent execution with Groq:
-
-```powershell
-Copy-Item .env.example .env
-# Set GROQ_API_KEY. GROQ_MODEL is optional.
-npm.cmd start
-```
-
-The production MCP server calls Groq internally. The API key stays in the server environment and is never returned to MCP clients or written to application logs. The default is `openai/gpt-oss-20b`, the lowest model verified with this Groq account; override it with `GROQ_MODEL`.
-
 ## Connect to the public MCP server
 
 The deployed server is available over unauthenticated HTTPS Streamable HTTP at:
@@ -34,6 +11,8 @@ https://chain-of-command-mcp.onrender.com/mcp
 ```
 
 Add that URL as a remote MCP server in an MCP-compatible assistant. MCP clients need no local Node.js process, API key, password, or authentication token. The hosted server handles MCP transport, task orchestration, persistence, and Groq inference.
+
+The ready-to-use strict JSON configuration is in `mcp.json`. JSON is used because MCP client configuration commonly expects an `mcpServers` object and strict JSON is broadly supported.
 
 After calling `submit_task`, repeatedly call `get_task_progress` or `get_task_result` until the task completes.
 
@@ -59,6 +38,63 @@ Example submission:
 ```
 
 The mode defaults to team; use baseline for one agent. baselinePasses permits bounded self-refinement. The ablation option accepts none, no_review, or no_repair for experiments.
+
+
+## CrewAI integration
+
+Live MCP team jobs use five reusable CrewAI agents: **Lead**, **Research specialist**, **Analysis specialist**, **Reviewer**, and **Final auditor**. The lead plans and synthesizes; the reviewer first attempts the task independently and later checks claims. Two specialists receive assignments from the plan for any user question. These are five identities with normally seven model calls. Repairs reuse those identities.
+
+Python executes CrewAI assignments. The Node engine retains schemas, retrieval, evidence links, quote validation, review coverage, repair, final audit, persistence and physical request accounting. Each job has its own Python worker with memory disabled. Agents execute sequentially through the shared Groq/Ollama adapter. Every retry counts toward the 12-call ceiling, and task cancellation terminates the worker. Baseline and explicit extraction retain their separate behavior.
+
+Install Python dependencies using `uv sync --frozen`. `CREWAI_PYTHON` can select an executable; otherwise the project `.venv` is preferred. The Dockerfile installs both runtimes for Render while retaining the Node HTTP entry point and Groq provider. Redeployment is required to activate these changes. See [CREWAI_RUN.md](CREWAI_RUN.md). The standalone three-agent retrieval demo has been replaced.
+
+CrewAI is the execution layer for assignments, not a second provider or a source of topic-specific agents. The Node workflow owns planning, dependency ordering, schemas, source retrieval, evidence validation, review, final auditing, budgets and cancellation. A short-lived Python worker receives one assignment at a time, runs it through the appropriate reusable CrewAI identity, and returns structured JSON over the local bridge. Memory and delegation are disabled so findings cannot bypass the Node evidence graph.
+
+Run a local CrewAI job with Ollama:
+
+```powershell
+uv sync --frozen
+node scripts/run-crew.mjs --input task.json --provider ollama --model mistral:latest --out results/crew-result.json
+```
+
+Run the same workflow with Groq by loading `.env` (keep all keys server-side):
+
+```powershell
+node --env-file-if-exists=.env scripts/run-crew.mjs --input task.json --provider groq --out results/crew-result.json
+```
+
+Groq failover accepts `GROQ_API_KEY`, `GROQ_API_KEY_BACKUP`, and `GROQ_API_KEY_BACKUP_2`. A backup is tried only after the preceding key receives HTTP 429, and every attempt remains within the task's physical call budget. The CLI writes a result JSON file and a matching private `.trace.jsonl` execution trace; generated files under `results/` are ignored by Git.
+
+## Run
+
+Execution cost is capped at **12 physical model requests per task**, including retries and backup-key requests. Smaller `maxCalls` values are honored; legacy values above 12 are capped. Progress polling does not launch another execution.
+
+The optional `execution` argument selects `auto` (default), `extractive`, or `sequential`. `auto` and `sequential` run the full planner → specialists → independent reviewer → reviewer → synthesis → final-audit workflow. Use `extractive` explicitly when a fast exact-quotation answer is preferred; it is not independently reviewed and completeness remains unassessed. Simple team tasks typically require six or seven requests. Groq production defaults disable optional discussion and repair rounds unless explicitly requested.
+
+Failed specialist dependencies block downstream tasks, and `taskStates` records completed, failed, blocked or interrupted work. HTTP 429 responses apply a per-key cooldown and bounded Retry-After waits. Exhausted quota returns a terminal `limited` result with partial evidence. A backup attempt consumes another call from the same budget. Strict JSON schemas remain enabled on correction attempts, and generic HTTP 400 errors are not mislabeled as JSON failures.
+
+Run `node --env-file-if-exists=.env scripts/verify-execution.mjs` for live verification of both execution paths. This uses the configured Groq credentials and incurs provider usage.
+
+Requires Node.js 22 or newer.
+
+```powershell
+npm.cmd install
+npm.cmd test
+npm.cmd run demo
+npm.cmd run evaluate -- --demo
+```
+
+Demos use deterministic fixtures, not a language model. The orchestration demo deliberately reports 25 users against a source saying 20; review repairs that specialist while preserving the other specialist's work. These demos establish control flow, not model quality.
+
+For live agent execution with Groq:
+
+```powershell
+Copy-Item .env.example .env
+# Set GROQ_API_KEY. GROQ_MODEL is optional.
+npm.cmd start
+```
+
+The production MCP server calls Groq internally. The API key stays in the server environment and is never returned to MCP clients or written to application logs. The default is `openai/gpt-oss-20b`, the lowest model verified with this Groq account; override it with `GROQ_MODEL`.
 
 ## Workflow
 
@@ -105,6 +141,35 @@ Up to four jobs may run concurrently. The oldest completed records are evicted w
 Limits cover specialist count, model calls, wall-clock duration, repair rounds, tool calls, tool rounds, output tokens per call and total reserved output tokens. Reservations occur before concurrent calls and are conservatively not refunded. The specialist limit excludes fixed planner/reviewer roles. Provider-reported total token usage is recorded separately. Input tokens and monetary cost are not hard-capped.
 
 ## Evaluation
+
+### Local Ollama verification
+
+With Ollama running and a model already downloaded, run:
+
+```powershell
+$env:OLLAMA_MODEL = 'mistral:latest'
+$env:OLLAMA_TIMEOUT_MS = '300000'
+npm.cmd run test:ollama
+```
+
+This uses only `localhost:11434`, does not load `.env`, and never downloads a model or falls back to a paid provider. `OLLAMA_TIMEOUT_MS` defaults to five minutes and can be lowered for quicker smoke tests. Without `OLLAMA_MODEL`, it selects the smallest downloaded model. Small models may produce incomplete or invalid answers even when all unit tests pass.
+
+Ollama `auto` preserves the full team workflow. Specialists run one at a time on the local runner, including independent tasks, to avoid queue-induced request timeouts. Only explicit `mode: "baseline"` skips team review. The native Ollama API requests an 8,192-token context (override with `requestOptions.num_ctx`) and preserves token accounting and structured validation. Larger context requires more memory. Each request remains bounded to five minutes; an explicit task `limits.timeoutMs` can allow up to one hour for the whole workflow (the default remains two minutes).
+
+The check runs two factual cases through both extraction and the full review workflow. It verifies expected counts and durations, accepted final statements, the 12-call ceiling, and criterion coverage for sequential execution. A failed check exits nonzero. Full traces and `summary.json` are saved under `results/ollama-*`. These are development smoke checks, not proof of general model accuracy.
+
+For the longer framework-comparison task, prepare real source excerpts and run:
+
+```powershell
+node scripts/fetch-framework-sources.mjs
+node scripts/prepare-framework-fixture.mjs
+$env:OLLAMA_MODEL = "mistral:latest"
+npm.cmd run test:ollama:team
+```
+
+This test uses only the local Ollama endpoint for inference. The separate preparation step downloads official repository documentation; raw documents and excerpt URLs are retained. The test requires multiple completed specialists, every review stage, accepted final statements, criterion coverage, and the requested comparison dimensions; it exits nonzero on failure. Requests, responses, the answer, and the result are saved under `results/ollama-team-*`. Source excerpts are evidence for this test, not a guarantee of exhaustive research or comparable performance benchmarks.
+
+Ollama requests use schema-constrained JSON. Large string-length ceilings are omitted from its generation grammar to avoid runner failures; the original schema remains in the prompt and application validation. Invalid task dependencies, duplicate claim IDs, and invalid audit indices enter bounded correction. Extraction copies a single verified quotation directly instead of using the model's accompanying prose; replacements remain visible in the trace. Incorrect quotations can use `maxRepairRounds`; unsupported quotations remain rejected.
 
 Run live comparisons on a JSON dataset:
 
@@ -199,5 +264,5 @@ For actual quality evaluation, use held-out cases and independent grades. `npm.c
 
 Production MCP entry points use Groq for planner, specialist, reviewer, repair, synthesis and final-audit calls. The included Dockerfile is ready for a long-lived Node.js host. The deployed endpoint is `https://chain-of-command-mcp.onrender.com/mcp`.
 
-In Render, configure `GROQ_API_KEY` as a secret environment variable and optionally set `GROQ_MODEL` (default: `openai/gpt-oss-20b`). Set `GROQ_API_KEY_BACKUP` only if you have a second Groq key: it is used only after the primary key receives HTTP 429 (rate limited). Add `EXA_API_KEY` if you want agents to search the public web when users provide no sources. Local `.env` values are not uploaded or copied to Render. Optional `GROQ_TIMEOUT_MS` controls the per-request deadline and defaults to 30000 milliseconds. JSON events on stderr report model start, completion, failure, duration, HTTP status and retryability without logging keys, prompts, provider response bodies or model output.
+In Render, configure `GROQ_API_KEY` as a secret environment variable and optionally set `GROQ_MODEL` (default: `openai/gpt-oss-20b`). Set `GROQ_API_KEY_BACKUP` and `GROQ_API_KEY_BACKUP_2` for independent failover keys; they are used only after the preceding key receives HTTP 429 (rate limited). Duplicate keys are ignored. Add `EXA_API_KEY` if you want agents to search the public web when users provide no sources. Local `.env` values are not uploaded or copied to Render. Optional `GROQ_TIMEOUT_MS` controls the per-request deadline and defaults to 30000 milliseconds. JSON events on stderr report model start, completion, failure, duration, HTTP status and retryability without logging keys, prompts, provider response bodies or model output.
 

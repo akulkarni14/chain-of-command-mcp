@@ -12,7 +12,13 @@ class BudgetError extends Error {}
 export async function runTask(rawInput, model, onProgress = () => {}, externalSignal, { tools = new ResearchTools() } = {}) {
   const input = inputSchema.parse(rawInput);
   const { prompt, limits, mode, ablation } = input;
+  limits.maxCalls = Math.min(12, limits.maxCalls);
+  if (model.preferCompact) {
+    if (rawInput.limits?.maxRepairRounds === undefined) limits.maxRepairRounds = 0;
+    if (rawInput.limits?.maxMessageRounds === undefined) limits.maxMessageRounds = 0;
+  }
   const sources = structuredClone(input.sources);
+  const independentSources = structuredClone(input.sources);
   const started = Date.now();
   const signal = AbortSignal.any([AbortSignal.timeout(limits.timeoutMs), ...(externalSignal ? [externalSignal] : [])]);
   const graph = new EvidenceGraph(sources);
@@ -20,6 +26,7 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
   const usage = { calls: 0, toolCalls: 0, reservedOutputTokens: 0, reportedTotalTokens: 0, callsWithUsage: 0 };
   let plan, answer = '', status = 'completed', coverage = [];
   const limitations = [];
+  const taskStates = {};
   let protectedCalls = 0;
   const canAfford = calls => limits.maxCalls - usage.calls >= calls && limits.maxTotalOutputTokens - usage.reservedOutputTokens >= calls * limits.maxOutputTokens;
   function skipOptional(activity) {
@@ -50,6 +57,7 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       const source = await bounded(() => tools.execute(request, signal));
       if (graph.sources.has(source.id)) throw new Error('Duplicate tool source ID');
       sources.push(source); graph.sources.set(source.id, source);
+      independentSources.push(structuredClone(source));
       const record = { stage: 'research_bootstrap', request, source };
       toolHistory.push(record); emit('tool_completed', record);
     } catch (error) {
@@ -61,7 +69,7 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
   }
   async function call(stage, originalContext, schema, allowTools = true) {
     const toolResults = [];
-    let retries = 0, outputCorrection;
+    let retries = 0, formatRetries = 0, transientRetries = 0, outputCorrection;
     for (let toolRound = 0; ;) {
       signal.throwIfAborted();
       const remaining = limits.maxTotalOutputTokens - usage.reservedOutputTokens;
@@ -69,20 +77,26 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       const availableTokens = remaining - reserve * limits.maxOutputTokens;
       if (usage.calls >= limits.maxCalls - reserve || availableTokens < 64) throw new BudgetError('Model call or output-token budget exhausted (including finalization reserve)');
       const allowance = Math.min(limits.maxOutputTokens, availableTokens);
-      usage.calls++; usage.reservedOutputTokens += allowance;
-      const callId = usage.calls, callStarted = Date.now(), taskId = originalContext.task?.id;
+      const charge = () => {
+        signal.throwIfAborted();
+        if (usage.calls >= limits.maxCalls - reserve || usage.reservedOutputTokens + allowance > limits.maxTotalOutputTokens - reserve * limits.maxOutputTokens) throw new BudgetError('Physical model request budget exhausted');
+        usage.calls++; usage.reservedOutputTokens += allowance;
+        emit('provider_attempt', { agent: stage, call: usage.calls });
+      };
+      const callId = usage.calls + 1, callStarted = Date.now(), taskId = originalContext.task?.id;
       emit(stage, { call: callId, taskId, attempt: retries + 1 });
       const canUseTools = allowTools && toolRound < limits.maxToolRounds && usage.toolCalls < limits.maxToolCalls;
       let response;
       try {
+      if (!model.accountsRequests) charge();
       response = await bounded(() => model.complete({
         stage,
         context: structuredClone({ ...originalContext,
-          sources: stage === 'independent_reviewer' ? [...input.sources, ...toolResults.filter(r => r.source).map(r => r.source)] : sources,
+          sources: stage === 'planner' && model.provider === 'ollama' ? sources.map(({ id, url }) => ({ id, url })) : stage === 'independent_reviewer' ? [...independentSources, ...toolResults.filter(r => r.source).map(r => r.source)] : sources,
           ...(outputCorrection ? { outputCorrection } : {}),
           ...(canUseTools ? { availableTools: tools.catalog() } : {}), ...(toolResults.length ? { toolResults } : {}) }),
         schema: JSON.stringify(z.toJSONSchema(canUseTools ? z.union([schema, toolRequestSchema]) : schema)),
-        maxOutputTokens: allowance, signal,
+        maxOutputTokens: allowance, signal, beforeRequest: charge,
       }));
       if (Number.isFinite(response.usage?.total_tokens) && response.usage.total_tokens >= 0) {
         usage.reportedTotalTokens += response.usage.total_tokens; usage.callsWithUsage++;
@@ -96,9 +110,10 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
         // One format correction is part of decoding a usable response, even when
         // optional provider retries are disabled. It still consumes normal budgets.
         const retryLimit = format ? Math.max(1, limits.maxModelRetries) : limits.maxModelRetries;
-        if (signal.aborted || retries >= retryLimit || (!format && !(error instanceof ModelError && error.retryable))) throw error;
+        if (signal.aborted || (format ? formatRetries : transientRetries) >= retryLimit || (!format && !(error instanceof ModelError && error.retryable))) throw error;
+        if (format) formatRetries++; else transientRetries++;
         retries++;
-        outputCorrection = format ? { instruction: 'Return a complete JSON object matching the required schema.', issues: error instanceof z.ZodError ? error.issues.map(i => ({ path: i.path, code: i.code })).slice(0, 20) : [] } : undefined;
+        if (format) outputCorrection = { instruction: error.code === 'MODEL_OUTPUT_TRUNCATED' ? 'The previous response exhausted the token limit. Return a complete, substantially shorter JSON object. Use concise claims, short exact quotations and no repeated prose.' : 'Return a complete JSON object matching the required schema.', issues: error instanceof z.ZodError ? error.issues.map(i => ({ path: i.path, code: i.code, message: i.message })).slice(0, 20) : [] };
         emit('model_retry', { agent: stage, taskId, call: callId, retry: retries, reason: format ? 'invalid_output' : 'transient_provider_error' });
         if (!format) {
           const waitMs = Math.max(250 * 2 ** (retries - 1), error.retryAfterMs ?? 0);
@@ -131,15 +146,40 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
   }
   const context = () => ({ prompt, sources, criteria: plan.criteria, plan: plan.tasks });
   async function work(task, feedback) {
+    taskStates[task.id] = 'running';
     const inbox = messages.filter(m => m.to === task.id && !m.delivered);
+    const local = model.provider === 'ollama';
+    const research = model.requiredSpecialists && plan.tasks[0].id === task.id;
+    const priorClaimIds = graph.snapshot().filter(claim => claim.taskId !== task.id).map(claim => claim.id);
+    const workSchema = findingSchema.safeExtend({
+      claims: z.array(findingSchema.shape.claims.element.extend({
+        ...(local ? { text: z.string().min(1).max(research ? 600 : 512), evidence: findingSchema.shape.claims.element.shape.evidence.unwrap().min(1), assumptions: z.array(z.string()).max(0).default([]), dependsOn: priorClaimIds.length ? z.array(z.enum(priorClaimIds)).max(priorClaimIds.length).default([]) : z.array(z.string()).max(0).default([]) } : {}),
+        ...(research ? { kind: z.literal('fact').default('fact') } : {}),
+      })).max(local ? 4 : 30),
+      ...(local ? { summary: z.string().max(240), messages: z.array(z.object({ to: z.enum(plan.tasks.map(t => t.id)), text: z.string().min(1).max(4000) })).max(limits.maxMessageRounds ? 12 : 0).default([]) } : {}),
+    }).superRefine((finding, ctx) => {
+      // Validate before replacing live evidence, so malformed dependencies can
+      // be corrected without poisoning the graph or aborting the entire team.
+      const candidate = new EvidenceGraph(sources);
+      candidate.claims = structuredClone(graph.claims);
+      try { candidate.replace(task.id, finding); candidate.checkStructure(); }
+      catch (error) { ctx.addIssue({ code: 'custom', path: ['claims'], message: `${error.message}. Use existing taskId:claimId references, or [] for direct source-backed claims.` }); }
+      finding.messages.forEach((message, index) => {
+        if (!plan.tasks.some(t => t.id === message.to)) ctx.addIssue({ code: 'custom', path: ['messages', index, 'to'], message: 'Recipient must be an existing task ID.' });
+      });
+    });
     const finding = await call('specialist', {
       ...context(), task, feedback,
       priorFinding: findings.get(task.id),
-      dependencies: task.dependsOn.map(id => ({ taskId: id, finding: findings.get(id) })),
+      dependencies: task.dependsOn.map(id => local
+        ? { taskId: id, premises: (findings.get(id)?.claims ?? []).map(claim => ({ reference: `${id}:${claim.id}`, statement: claim.text, evidence: claim.evidence })) }
+        : { taskId: id, finding: findings.get(id) }),
       inbox,
-    }, findingSchema);
+      ...(model.provider === 'ollama' && !limits.maxMessageRounds ? { communication: 'Peer discussion is disabled. Return messages: [].' } : {}),
+    }, workSchema);
     for (const message of finding.messages) if (!plan.tasks.some(t => t.id === message.to)) throw new Error('Message recipient is not in the plan');
     graph.replace(task.id, finding); findings.set(task.id, finding);
+    taskStates[task.id] = 'completed';
     for (const message of inbox) { message.delivered = true; emit('message_delivered', { messageId: message.id, taskId: task.id, from: message.from }); }
     for (const message of finding.messages) {
       if (messages.some(m => m.from === task.id && m.to === message.to && m.text === message.text)) continue;
@@ -162,14 +202,36 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
   async function execute(selected, feedback) {
     const pending = new Set(selected);
     const failures = [];
+    for (const id of selected) taskStates[id] = 'pending';
+    const failed = new Set(Object.keys(taskStates).filter(id => ['failed', 'blocked'].includes(taskStates[id])));
     while (pending.size) {
+      let blocked;
+      do {
+        blocked = false;
+        for (const task of plan.tasks) if (pending.has(task.id) && task.dependsOn.some(id => failed.has(id))) {
+          blocked = true;
+          pending.delete(task.id); failed.add(task.id);
+          taskStates[task.id] = 'blocked';
+          emit('specialist_blocked', { taskId: task.id, reason: 'dependency_failed' });
+          limitations.push(`Specialist ${task.id} was blocked by a failed dependency.`);
+        }
+      } while (blocked);
+      if (!pending.size) break;
       const ready = plan.tasks.filter(t => pending.has(t.id) && t.dependsOn.every(d => !pending.has(d)));
       if (!ready.length) throw new Error('No runnable tasks');
-      const results = await Promise.allSettled(ready.map(t => work(t, feedback)));
+      // A local runner commonly has one inference slot. Parallel requests spend
+      // their timeout queued behind one another; explicit sequential execution
+      // must also honor its name when the plan has independent tasks.
+      const results = [];
+      if (input.execution === 'sequential' || model.provider === 'ollama') {
+        for (const task of ready) results.push((await Promise.allSettled([work(task, feedback)]))[0]);
+      } else results.push(...await Promise.allSettled(ready.map(t => work(t, feedback))));
       results.forEach((result, index) => {
         const task = ready[index];
         pending.delete(task.id);
         if (result.status !== 'rejected') return;
+        failed.add(task.id);
+        taskStates[task.id] = 'failed';
         if (result.reason instanceof BudgetError || signal.aborted) throw result.reason;
         const detail = { taskId: task.id, ...errorDetails(result.reason) };
         failures.push(detail);
@@ -182,7 +244,56 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
   }
   try {
     await bootstrapWebEvidence();
-    if (mode === 'baseline') {
+    // Team mode must stay multi-agent by default.  The previous `auto` shortcut
+    // silently converted short factual prompts into a one-specialist extractive
+    // run whenever the provider preferred compact output.  That made the UI
+    // appear to run a single agent even though the caller selected the team.
+    // Keep the fast path available, but require callers to opt into it.
+    const extractive = mode === 'team' && ablation === 'none' && input.execution === 'extractive';
+    if (extractive) {
+      plan = { criteria: [prompt], tasks: [{ id: 'facts', role: 'Evidence specialist', instruction: prompt, dependsOn: [] }] };
+      taskStates.facts = 'running';
+      emit('planned', { plan, execution: 'extractive' });
+      const extractionContext = { prompt, sources, task: plan.tasks[0], instruction: 'Answer with a few concise facts covering every requested item. Each claim.text MUST be an exact verbatim excerpt from its cited source, identical to evidence.quote, including punctuation. Do not paraphrase. Return no claims if the sources do not answer the question. Use empty assumptions, dependsOn and messages.' };
+      // In extractive mode the source quotation is the output, not model prose.
+      // Preserve the proposal in the trace so this replacement remains visible.
+      const selectVerifiedQuotes = finding => ({ ...finding, claims: finding.claims.map(claim => {
+        const evidence = claim.evidence.length === 1 ? claim.evidence[0] : undefined;
+        if (!evidence || claim.assumptions.length || claim.dependsOn.length ||
+            !sources.some(source => source.id === evidence.sourceId && source.text.includes(evidence.quote))) return claim;
+        if (claim.text !== evidence.quote) emit('extractive_quote_selected', { claimId: claim.id, proposedText: claim.text, quote: evidence.quote });
+        return { ...claim, text: evidence.quote };
+      }) });
+      let finding = selectVerifiedQuotes(await call('specialist', extractionContext, findingSchema, false));
+      for (let round = 0; round < limits.maxRepairRounds && canAfford(1); round++) {
+        const invalid = finding.claims.filter(claim => claim.assumptions.length || claim.dependsOn.length || !claim.evidence.length ||
+          !claim.evidence.some(e => e.quote === claim.text) ||
+          !claim.evidence.every(e => sources.some(source => source.id === e.sourceId && source.text.includes(e.quote))));
+        if (!invalid.length) break;
+        emit('extractive_repair', { round: round + 1, claimIds: invalid.map(claim => claim.id) });
+        try {
+          finding = selectVerifiedQuotes(await call('specialist', { ...extractionContext, priorFinding: finding,
+            feedback: `Correct these claims: ${invalid.map(claim => claim.id).join(', ')}. Copy exact source text into BOTH text and evidence.quote, including punctuation. Remove assumptions and dependencies. Preserve other valid claims. Omit claims lacking exact source evidence.` }, findingSchema, false));
+        } catch (error) {
+          if (signal.aborted) throw error;
+          limitations.push('Extractive repair failed; the previous finding was retained for evidence checks.');
+          break;
+        }
+      }
+      graph.replace('facts', finding); graph.checkStructure();
+      taskStates.facts = 'completed';
+      emit('specialist_completed', { taskId: 'facts', finding });
+      const verdicts = graph.snapshot().map(c => ({ claimId: c.id, supported: c.dependsOn.length === 0 && c.evidence.some(e => e.quote === c.text), reason: 'Deterministic verbatim-source check; no independent semantic review.' }));
+      graph.review(verdicts);
+      reviews.push({ round: 0, method: 'exact_quote', verdicts, criterionChecks: [] });
+      emit('reviewed', { method: 'exact_quote' });
+      for (const claim of graph.snapshot()) if (claim.status === 'supported') finalAudit.push({ index: finalAudit.length, text: claim.text, claimIds: [claim.id], accepted: true, reason: 'Exact source quotation copied without generated synthesis.' });
+      answer = finalAudit.map(s => `${s.text} [${s.claimIds.join(', ')}]`).join('\n\n');
+      limitations.push('Extractive execution: source quotations checked mechanically; relevance, completeness and source truth are not independently reviewed. Use execution=sequential for semantic multi-agent review.');
+      coverage = assessCoverage(plan.criteria, [], new Set(), new Set(graph.claims.keys()));
+      if (!answer) status = 'limited';
+      emit('final_audited', { statements: finalAudit, method: 'exact_quote' });
+    } else if (mode === 'baseline') {
       let previous;
       for (let pass = 0; pass < input.baselinePasses; pass++) {
         if (previous && (usage.calls >= limits.maxCalls || limits.maxTotalOutputTokens - usage.reservedOutputTokens < 64)) {
@@ -195,11 +306,20 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
     } else {
       // Make the specialist limit part of the provider-enforced response contract as well as
       // validating it below. The planner must consolidate related responsibilities itself.
-      const constrainedPlanSchema = planSchema.extend({ tasks: z.array(taskSchema).min(1).max(limits.maxAgents) });
+      const localTaskIds = Array.from({ length: limits.maxAgents }, (_, i) => `task${i + 1}`);
+      const plannerTaskSchema = model.provider === 'ollama'
+        ? taskSchema.extend({ id: z.enum(localTaskIds), dependsOn: z.array(z.enum(localTaskIds)).max(limits.maxAgents).default([]) })
+        : taskSchema;
+      const constrainedPlanSchema = planSchema.extend({ tasks: z.array(plannerTaskSchema).min(Math.min(model.requiredSpecialists ?? 1, limits.maxAgents)).max(limits.maxAgents) }).superRefine((value, ctx) => {
+        try { validatePlan(value, limits.maxAgents); }
+        catch (error) { ctx.addIssue({ code: 'custom', path: ['tasks'], message: error.message }); }
+      });
       // Planning does not require a tool round. Sending the plan schema directly lets
       // Groq's strict structured output enforce `tasks.maxItems` at generation time.
       try {
-        plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents }, constrainedPlanSchema, false);
+        plan = await call('planner', { prompt, sources, maxAgents: limits.maxAgents,
+          ...(model.provider === 'ollama' ? { instruction: `Use only these task IDs: ${localTaskIds.join(', ')}. Split responsibilities across the available specialists. Each task must own part of the requested deliverable. Dependencies refer only to tasks actually included in this plan, never sources or unplanned work. Prefer dependsOn: [] when tasks can read the supplied sources independently. The synthesizer will combine results; do not create a separate synthesis task.` } : {}),
+        }, constrainedPlanSchema, false);
       } catch (error) {
         const invalidPlanFormat = error instanceof z.ZodError || (error instanceof ModelError && error.format);
         if (!invalidPlanFormat) throw error;
@@ -210,10 +330,10 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
             role: 'Consolidated Research and Analysis Specialist',
             instruction: `Address every requirement in the user request using the supplied evidence. Combine research, analysis and reporting responsibilities, cite exact supporting text, and state any unsupported point as a limitation. User request: ${prompt.slice(0, 7000)}`,
             dependsOn: [],
-          }],
+          }, ...(model.requiredSpecialists > 1 && limits.maxAgents > 1 ? [{ id: 'task2', role: 'Analysis Specialist', instruction: `Compare and critically evaluate the source-backed findings, cover every requested deliverable, and provide any requested recommendation as a conditional assessment with cited premises. User request: ${prompt.slice(0, 7000)}`, dependsOn: ['task1'] }] : [])],
         });
         limitations.push('Planner output was malformed after bounded correction; a validated consolidated plan preserved the complete user request.');
-        emit('planner_fallback', { reason: 'invalid_output', taskCount: 1 });
+        emit('planner_fallback', { reason: 'invalid_output', taskCount: plan.tasks.length });
       }
       validatePlan(plan, limits.maxAgents); emit('planned', { plan });
       await execute(new Set(plan.tasks.map(t => t.id)));
@@ -257,7 +377,28 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
         for (let round = 0; round <= maxRounds; round++) {
           protectedCalls = finalCalls;
           let review;
-          try { review = await call('reviewer', { ...context(), claims: graph.snapshot(), findings: Object.fromEntries(findings), independent }, reviewSchema, false); }
+          const claimIds = [...graph.claims.keys()];
+            const completeReviewSchema = model.provider === 'ollama' && claimIds.length ? reviewSchema.extend({
+              targetedIssues: z.array(reviewSchema.shape.targetedIssues.unwrap().element.extend({ taskIds: z.array(z.enum(plan.tasks.map(task => task.id))).min(1), reason: z.string().min(1).max(160) })).default([]),
+            verdicts: z.array(reviewSchema.shape.verdicts.element.extend({ claimId: z.enum(claimIds), reason: z.string().min(1).max(160) })).length(claimIds.length),
+            criterionChecks: z.array(reviewSchema.shape.criterionChecks.unwrap().element.extend({
+                index: z.number().int().min(0).max(plan.criteria.length - 1),
+                taskIds: z.array(z.enum(plan.tasks.map(task => task.id))).max(plan.tasks.length).default([]),
+              claimIds: z.array(z.enum(claimIds)).max(claimIds.length),
+              reason: z.string().min(1).max(160),
+            })).length(plan.criteria.length),
+          }) : reviewSchema;
+          const contextualReviewSchema = completeReviewSchema.superRefine((value, ctx) => {
+            const candidate = new EvidenceGraph(sources);
+            candidate.claims = structuredClone(graph.claims);
+            try {
+              candidate.review(value.verdicts);
+              assessCoverage(plan.criteria, value.criterionChecks, new Set(), new Set(candidate.claims.keys()));
+              const taskIds = new Set(plan.tasks.map(task => task.id));
+              if ([...value.targetedIssues, ...value.criterionChecks].some(item => item.taskIds.some(id => !taskIds.has(id)))) throw new Error('Unknown repair task ID');
+            } catch (error) { ctx.addIssue({ code: 'custom', message: `${error.message}. Copy full claim IDs and task IDs from the supplied context; use unique zero-based criterion indices.` }); }
+          });
+          try { review = await call('reviewer', { ...context(), claims: graph.snapshot(), ...(model.provider === 'ollama' ? {} : { findings: Object.fromEntries(findings) }), independent }, contextualReviewSchema, false); }
           catch (error) {
             if (!(error instanceof BudgetError) || !checkpoint) throw error;
             restoreCheckpoint(); skipOptional('Repair'); break;
@@ -316,17 +457,28 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
         }
       }
       const draft = await call('synthesizer', {
-        ...context(), claims: graph.snapshot(),
-        instruction: `Produce individually auditable statements with claim IDs. Use only ${ablation === 'no_review' ? 'unchecked' : 'supported'} claims. Omit unsupported assertions. Use an empty statements array if nothing can be established.`,
+        ...context(), claims: graph.snapshot(), coverage,
+        instruction: `Produce individually auditable statements with claim IDs. Use only ${ablation === 'no_review' ? 'unchecked' : 'supported'} claims. For each covered criterion, preserve the meaning of its supporting claims in the final statements and cite those claim IDs. Do not add unrelated references merely to satisfy coverage. Omit unsupported assertions. Use an empty statements array if nothing can be established.`,
       }, synthesisSchema, false);
       // Free-form limitations are kept in the record, never mixed into the audited answer.
       limitations.push(...draft.limitations);
       let verdicts = [];
       if (draft.statements.length && ablation !== 'no_review') {
+        const completeAuditSchema = model.provider === 'ollama' ? auditSchema.extend({
+          verdicts: z.array(auditSchema.shape.verdicts.element.extend({ index: z.number().int().min(0).max(draft.statements.length - 1), reason: z.string().min(1).max(160) })).length(draft.statements.length),
+        }) : auditSchema;
+        const indexedAuditSchema = completeAuditSchema.superRefine((value, ctx) => {
+          const seen = new Set();
+          value.verdicts.forEach((verdict, index) => {
+            if (verdict.index >= draft.statements.length || seen.has(verdict.index))
+              ctx.addIssue({ code: 'custom', path: ['verdicts', index, 'index'], message: `Use a unique zero-based statement index below ${draft.statements.length}` });
+            seen.add(verdict.index);
+          });
+        });
         const audit = await call('final_auditor', {
           prompt, sources, statements: draft.statements, claims: graph.snapshot(),
           instruction: 'For every statement index, check that the entire statement is entailed by its cited supported claims and their evidence. Reject additions, contradictions and overstated certainty. Return one verdict per index.',
-        }, auditSchema, false);
+        }, indexedAuditSchema, false);
         const seen = new Set();
         for (const verdict of audit.verdicts) {
           if (verdict.index >= draft.statements.length || seen.has(verdict.index)) throw new Error('Invalid final audit index');
@@ -350,15 +502,16 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       if (!accepted.length) limitations.push('No final statement passed the configured checks.');
     }
   } catch (error) {
-    status = error instanceof BudgetError || signal.aborted ? 'limited' : 'failed';
+    status = error instanceof BudgetError || signal.aborted || error?.code === 'HTTP_429' ? 'limited' : 'failed';
     limitations.push(signal.aborted ? 'Task cancelled or wall-clock deadline reached.' : error.message);
   }
   const unresolved = graph.snapshot().filter(c => c.status !== 'supported');
+  for (const id of Object.keys(taskStates)) if (['running', 'pending'].includes(taskStates[id])) taskStates[id] = 'interrupted';
   if (plan && !finalAudit.length) coverage = assessCoverage(plan.criteria, [], new Set(), new Set(graph.claims.keys()));
   const undelivered = messages.filter(m => !m.delivered).length;
   if (undelivered) limitations.push(`${undelivered} peer message(s) remain undelivered within the configured discussion budget.`);
   if (unresolved.length) limitations.push(`${unresolved.length} claim(s) remain unresolved or unchecked; consult the evidence record.`);
   if (!answer) answer = 'No complete answer was produced. See limitations and partial evidence.';
   emit('finished', { status });
-  return { status, mode, ablation, answer, limitations: [...new Set(limitations)], plan, coverage, evidence: graph.snapshot(), sources, reviews, finalAudit, toolHistory, messages, usage, elapsedMs: Date.now() - started, events };
+  return { status, mode, ablation, answer, limitations: [...new Set(limitations)], plan, taskStates, coverage, evidence: graph.snapshot(), sources, reviews, finalAudit, toolHistory, messages, usage, elapsedMs: Date.now() - started, events };
 }

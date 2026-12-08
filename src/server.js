@@ -3,7 +3,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { runTask } from './engine.js';
+import { runIntegratedTask as runTask } from './workflow.js';
 import { inputSchema, limitsSchema, sourceSchema } from './schemas.js';
 import { GroqModel } from './model.js';
 import { JobStore } from './store.js';
@@ -25,6 +25,7 @@ export function createServer(model, { store, tools = new ResearchTools(), modelF
     inputSchema: {
       prompt: z.string().min(1).max(30000), sources: z.array(sourceSchema).max(30).optional(),
       limits: limitsSchema.optional(), mode: z.enum(['team', 'baseline']).optional(),
+      execution: z.enum(['auto', 'sequential', 'extractive']).optional(),
       ablation: z.enum(['none', 'no_review', 'no_repair']).optional(), baselinePasses: z.number().int().min(1).max(30).optional(),
     },
   }, async args => {
@@ -40,7 +41,7 @@ export function createServer(model, { store, tools = new ResearchTools(), modelF
     store?.save(job); jobs.set(id, job); owned.add(id);
     logEvent('task_created', { taskId: id, sessionId, mode: input.mode });
     job.promise = executionContext.run({ taskId: id, sessionId }, () => runTask(input, modelFactory ? modelFactory() : model, event => {
-      logEvent('task_stage', { taskId: id, sessionId, stage: event.stage, agent: event.agent, call: event.call, durationMs: event.durationMs });
+      logEvent('task_stage', { taskId: id, sessionId, stage: event.stage, agent: event.agent, call: event.call, durationMs: event.durationMs, waitMs: event.waitMs, errorName: event.errorName, errorCode: event.errorCode });
       job.progress.push(event); persist(job);
     }, controller.signal, { tools }))
       .then(result => {

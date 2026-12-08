@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "chain-of-command": {
+      "type": "http",
+      "url": "https://chain-of-command-mcp.onrender.com/mcp"
+    }
+  }
+}

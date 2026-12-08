@@ -46,6 +46,22 @@ test('Groq uses a backup key only after the primary key is rate limited', async 
   assert.deepEqual(credentials, ['Bearer primary-secret', 'Bearer backup-secret']);
 });
 
+test('Groq rotates through a third key when both earlier keys are rate limited', async () => {
+  const credentials = [];
+  const model = new GroqModel({ apiKey: 'primary-secret', backupApiKey: 'backup-secret', backupApiKey2: 'third-secret', fetchImpl: async (_, options) => {
+    credentials.push(options.headers.Authorization);
+    if (credentials.length < 3) return new Response('rate limited', { status: 429 });
+    return new Response(JSON.stringify({ choices: [{ message: { content: '{"criteria":["answer"],"tasks":[{"id":"a","role":"researcher","instruction":"answer","dependsOn":[]}]}' } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  } });
+  await model.complete(args);
+  assert.deepEqual(credentials, ['Bearer primary-secret', 'Bearer backup-secret', 'Bearer third-secret']);
+});
+
+test('Groq ignores a third key when it duplicates an earlier credential', () => {
+  const model = new GroqModel({ apiKey: 'primary-secret', backupApiKey: 'backup-secret', backupApiKey2: 'backup-secret' });
+  assert.equal(model.backupApiKey2, undefined);
+});
+
 test('Groq never uses a backup key for authentication failures', async () => {
   let requests = 0;
   const model = new GroqModel({ apiKey: 'primary-secret', backupApiKey: 'backup-secret', fetchImpl: async () => { requests++; return new Response('denied', { status: 401 }); } });
@@ -106,13 +122,14 @@ test('full orchestration passes through strict Groq wire envelopes', async () =>
     const value = schema.properties?.result ? { result: response.value } : response.value;
     return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(value) } }] }));
   } });
-  const result = await runTask(demoInput, model);
+  const result = await runTask({ ...demoInput, execution: 'sequential' }, model);
   assert.equal(result.status, 'completed');
   assert.ok(result.answer);
   for (const stage of ['planner', 'specialist', 'independent_reviewer', 'reviewer', 'synthesizer', 'final_auditor']) assert.ok(stages.has(stage), stage);
 });
 
-test('rate limits expose Retry-After without leaking response bodies', async () => {
+test('rate limits expose Retry-After without leaking response bodies', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1700000000000 });
   const model = new GroqModel({ apiKey: 'fixture', backupApiKey: '', fetchImpl: async () => new Response('private', {status:429,headers:{'Retry-After':'2'}}) });
   await assert.rejects(model.complete(args), e => e.code === 'HTTP_429' && e.retryAfterMs === 2000 && !e.message.includes('private'));
 });
@@ -127,18 +144,18 @@ test('provider JSON generation rejection uses existing format retry handling', a
  await assert.rejects(model.complete(args), e=>e.format===true && e.code==='MODEL_INVALID_JSON' && !e.message.includes('private'));
 });
 
-test('generic structured-output HTTP 400 uses the bounded format fallback', async () => {
+test('generic HTTP 400 is not mislabeled as invalid JSON', async () => {
   const model = new GroqModel({ apiKey: 'fixture', fetchImpl: async () => new Response(JSON.stringify({ error: { code: 'invalid_request_error', message: 'private detail' } }), { status: 400 }) });
-  await assert.rejects(model.complete(args), error => error.format === true && error.code === 'MODEL_INVALID_JSON' && !error.message.includes('private'));
+  await assert.rejects(model.complete(args), error => error.format === false && error.code === 'HTTP_400' && !error.message.includes('private'));
 });
 
-test('format correction retry bypasses provider parsing and remains server validated', async () => {
+test('format correction retains strict structured output', async () => {
   let body;
   const model = new GroqModel({ apiKey: 'fixture', fetchImpl: async (_, options) => {
     body = JSON.parse(options.body);
     return new Response(JSON.stringify({ choices: [{ message: { content: '{"criteria":["answer"],"tasks":[{"id":"a","role":"researcher","instruction":"answer","dependsOn":[]}]}' } }] }));
   } });
   await model.complete({ ...args, context: { ...args.context, outputCorrection: { instruction: 'Correct JSON' } } });
-  assert.equal(body.response_format, undefined);
+  assert.equal(body.response_format.json_schema.strict, true);
   assert.match(body.messages[0].content, /matching this schema/);
 });

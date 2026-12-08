@@ -5,10 +5,10 @@ const id = idSchema;
 export const sourceSchema = z.object({ id, text: z.string().min(1).max(30000), url: z.string().url().optional() });
 export const limitsSchema = z.object({
   maxAgents: z.number().int().min(1).max(12).default(4),
-  maxCalls: z.number().int().min(1).max(200).default(30),
+  maxCalls: z.number().int().min(1).max(200).default(12),
   maxOutputTokens: z.number().int().min(64).max(8192).default(1500),
   maxTotalOutputTokens: z.number().int().min(64).max(200000).default(30000),
-  timeoutMs: z.number().int().min(100).max(600000).default(120000),
+  timeoutMs: z.number().int().min(100).max(3600000).default(120000),
   maxRepairRounds: z.number().int().min(0).max(5).default(1),
   maxToolCalls: z.number().int().min(0).max(50).default(8),
   maxToolRounds: z.number().int().min(0).max(5).default(2),
@@ -20,6 +20,7 @@ export const inputSchema = z.object({
   sources: z.array(sourceSchema).max(30).default([]),
   limits: limitsSchema.default(() => limitsSchema.parse({})),
   mode: z.enum(['team', 'baseline']).default('team'),
+  execution: z.enum(['auto', 'sequential', 'extractive']).default('auto'),
   ablation: z.enum(['none', 'no_review', 'no_repair']).default('none'),
   baselinePasses: z.number().int().min(1).max(30).default(1),
 }).strict().superRefine((value, ctx) => {
@@ -32,11 +33,15 @@ export const findingSchema = z.object({
   summary: z.string().max(12000),
   claims: z.array(z.object({
     id, text: z.string().min(1).max(8000),
+    kind: z.enum(['fact', 'assessment']).default('fact'),
     evidence: z.array(z.object({ sourceId: id, quote: z.string().min(1).max(10000) })).max(20).default([]),
     assumptions: z.array(z.string()).max(20).default([]),
     dependsOn: z.array(z.string()).max(30).default([]),
   })).max(30),
   messages: z.array(z.object({ to: id, text: z.string().min(1).max(4000) })).max(12).default([]),
+}).superRefine((value, ctx) => {
+  if (new Set(value.claims.map(claim => claim.id)).size !== value.claims.length)
+    ctx.addIssue({ code: 'custom', path: ['claims'], message: 'Claim IDs must be unique within a finding' });
 });
 export const reviewSchema = z.object({
   verdicts: z.array(z.object({ claimId: z.string(), supported: z.boolean(), reason: z.string().min(1) })).max(360),

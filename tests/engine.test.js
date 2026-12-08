@@ -15,6 +15,17 @@ test('review repairs the wrong specialist and preserves unaffected work', async 
   assert.deepEqual(result.events.find(e => e.stage === 'repair').taskIds, ['size']);
 });
 
+test('auto keeps compact providers on the full team workflow', async () => {
+  const model = new DemoModel();
+  model.preferCompact = true;
+  const result = await runTask({ ...demoInput, execution: 'auto' }, model);
+  assert.equal(result.status, 'completed');
+  assert.ok(result.events.some(event => event.stage === 'planner'));
+  assert.ok(result.events.some(event => event.stage === 'independent_reviewer'));
+  assert.ok(result.events.some(event => event.stage === 'final_audited'));
+  assert.equal(result.events.some(event => event.execution === 'extractive'), false);
+});
+
 test('independent reviewer never receives specialist answers', async () => {
   const fixture = new DemoModel(); let checked = false;
   const model = { complete: async req => {
@@ -25,6 +36,17 @@ test('independent reviewer never receives specialist answers', async () => {
     return fixture.complete(req);
   } };
   await runTask(demoInput, model); assert.ok(checked);
+});
+
+test('synthesis receives reviewed coverage after repairs', async () => {
+  const fixture = new DemoModel(); let received;
+  const result = await runTask(demoInput, { complete: async request => {
+    if (request.stage === 'synthesizer') received = request.context.coverage;
+    return fixture.complete(request);
+  } });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(received, result.reviews.at(-1).coverage);
+  assert.ok(received.length && received.every(item => item.status === 'covered' && item.claimIds.length));
 });
 
 test('parallel specialists both start before either finishes', async () => {
