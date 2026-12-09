@@ -27,3 +27,17 @@ abstract-draft.md
 PRESENTATION_GUIDE.md
 MCP-CONNECTION-GUIDE.txt
 SAMPLING-DIAGNOSTICS.md
+
+# Presentation artifacts and local presentation exports.
+*.ppt
+*.pptx
+*.pptm
+*.pot
+*.potx
+*.pps
+*.ppsx
+*.odp
+presentation-output/
+
+# Example MCP configuration may contain local or placeholder credentials.
+sample_mcp_config.json

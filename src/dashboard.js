@@ -87,8 +87,18 @@ export async function createDashboard({ model, modelName, demo = false, store, t
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const demo = process.argv.includes('--demo');
+    const provider = process.env.MODEL_PROVIDER || (process.env.MODEL_BASE_URL?.includes('11434') ? 'ollama' : 'compatible');
     const model = !demo && process.env.MODEL_BASE_URL && process.env.MODEL_NAME
-      ? new ChatModel({ baseUrl: process.env.MODEL_BASE_URL, model: process.env.MODEL_NAME, apiKey: process.env.MODEL_API_KEY }) : undefined;
+      ? new ChatModel({
+        baseUrl: process.env.MODEL_BASE_URL,
+        model: process.env.MODEL_NAME,
+        apiKey: process.env.MODEL_API_KEY,
+        provider,
+        structuredOutput: provider === 'ollama',
+        strictStructuredOutput: provider === 'ollama',
+        timeoutMs: Number(process.env.MODEL_TIMEOUT_MS || (provider === 'ollama' ? 300000 : 30000)),
+        requestOptions: provider === 'ollama' ? { num_ctx: Number(process.env.OLLAMA_NUM_CTX || 8192) } : {},
+      }) : undefined;
     const app = await createDashboard({ demo, model, modelName: process.env.MODEL_NAME,
       store: new JobStore(process.env.DASHBOARD_DATA_DIR || fileURLToPath(new URL(`../.data/dashboard-${demo ? 'demo' : 'live'}`, import.meta.url))),
       tools: new ResearchTools({ allowedHosts: (process.env.RESEARCH_ALLOWED_HOSTS ?? '').split(',') }),

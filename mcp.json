@@ -1,6 +1,14 @@
+
 {
   "mcpServers": {
-    "chain-of-command": {
+    "chain-of-command-local": {
+      "command": "node",
+      "args": [
+        "--env-file=.env",
+        "src/server.js"
+      ]
+    },
+    "chain-of-command-remote": {
       "type": "http",
       "url": "https://chain-of-command-mcp.onrender.com/mcp"
     }

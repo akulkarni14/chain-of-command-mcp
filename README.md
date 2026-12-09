@@ -12,7 +12,7 @@ https://chain-of-command-mcp.onrender.com/mcp
 
 Add that URL as a remote MCP server in an MCP-compatible assistant. MCP clients need no local Node.js process, API key, password, or authentication token. The hosted server handles MCP transport, task orchestration, persistence, and Groq inference.
 
-The ready-to-use strict JSON configuration is in `mcp.json`. JSON is used because MCP client configuration commonly expects an `mcpServers` object and strict JSON is broadly supported.
+Both configurations are in `mcp.json`: `chain-of-command-local` starts this checkout over stdio, while `chain-of-command-remote` connects to the hosted HTTPS server. Update the local entry's absolute Windows paths if the project is moved. JSON is used because MCP client configuration commonly expects an `mcpServers` object and strict JSON is broadly supported.
 
 After calling `submit_task`, repeatedly call `get_task_progress` or `get_task_result` until the task completes.
 
@@ -241,7 +241,7 @@ npm.cmd run dashboard
 The first diagnostic checks configuration locally. Only the explicit --live option sends a small source-based request to the configured model endpoint; it checks connectivity and response format, not answer quality. Keys are never printed. No other apps or accounts are accessed.
 
 
-The dashboard provides task submission, source inputs, team/baseline selection, resource limits, progress, evidence quotations, review activity, cancellation, copy-answer and JSON export. Source text and answers are rendered as text rather than HTML. The browser only calls the local server; provider credentials stay server-side.
+The dashboard provides task submission, source inputs, team/baseline selection, resource limits, progress, evidence quotations, review activity, cancellation, copy-answer and JSON export. Source text and answers are rendered as text rather than HTML. The browser only calls the local server; provider credentials stay server-side. Set `MODEL_PROVIDER=ollama`, `MODEL_BASE_URL=http://127.0.0.1:11434/v1`, and `MODEL_NAME=mistral:latest` in `.env` to run the full CrewAI workflow through the browser with local Ollama. Ollama runs receive a one-hour workflow budget by default; set `OLLAMA_WORKFLOW_TIMEOUT_MS` to change it up to the one-hour safety cap. If `EXA_API_KEY` is also set, the server performs bounded Exa retrieval for tasks without supplied sources.
 
 The dashboard binds to 127.0.0.1 and validates Host, Origin and write-request tokens. It is intended for local use, not direct public hosting. PORT selects a different local port. The dashboard has separate demo/live history directories under .data, distinct from the stdio MCP server; DASHBOARD_DATA_DIR can override them. Do not point two concurrent processes at the same history directory.
 
