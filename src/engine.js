@@ -55,10 +55,21 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
     emit('web_search', { provider: 'exa', purpose: 'source_bootstrap' });
     try {
       const source = await bounded(() => tools.execute(request, signal));
-      if (graph.sources.has(source.id)) throw new Error('Duplicate tool source ID');
-      sources.push(source); graph.sources.set(source.id, source);
-      independentSources.push(structuredClone(source));
-      const record = { stage: 'research_bootstrap', request, source };
+      const discovered = Array.isArray(source.documents) && source.documents.length
+        ? source.documents.map((document, index) => ({
+          ...document,
+          id: `${source.id}_${index + 1}`,
+          kind: source.kind,
+          query: source.query,
+          retrievedAt: source.retrievedAt,
+        }))
+        : [source];
+      for (const item of discovered) {
+        if (graph.sources.has(item.id)) throw new Error('Duplicate tool source ID');
+        sources.push(item); graph.sources.set(item.id, item);
+        independentSources.push(structuredClone(item));
+      }
+      const record = { stage: 'research_bootstrap', request, source, sources: discovered };
       toolHistory.push(record); emit('tool_completed', record);
     } catch (error) {
       if (signal.aborted) throw error;
@@ -489,15 +500,24 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       const accepted = [];
       draft.statements.forEach((statement, index) => {
         const validReferences = statement.claimIds.every(id => graph.claims.get(id)?.status === (ablation === 'no_review' ? 'unchecked' : 'supported'));
+        // Do not let a small model pack conclusions from other claims into a
+        // criterion slot while citing only that slot's references. This was
+        // especially visible with local models that returned a numbered report
+        // in the first synthesis slot and caused the final answer to appear
+        // complete even though most criteria were unresolved.
+        const citedInText = [...graph.claims.keys()].filter(id => statement.text.includes(id));
+        const referencesMatchText = citedInText.every(id => statement.claimIds.includes(id));
         const verdict = verdicts.find(v => v.index === index);
-        const supported = validReferences && (ablation === 'no_review' || verdict?.supported === true);
-        finalAudit.push({ index, ...statement, accepted: supported, reason: !validReferences ? 'Missing or unresolved claim reference' : verdict?.reason ?? (ablation === 'no_review' ? 'Semantic review disabled' : 'Auditor omitted statement') });
+        const supported = validReferences && referencesMatchText && (ablation === 'no_review' || verdict?.supported === true);
+        finalAudit.push({ index, ...statement, accepted: supported, reason: !validReferences ? 'Missing or unresolved claim reference' : !referencesMatchText ? 'Statement mentions a claim outside its citation list' : verdict?.reason ?? (ablation === 'no_review' ? 'Semantic review disabled' : 'Auditor omitted statement') });
         if (supported) accepted.push(`${statement.text} [${statement.claimIds.join(', ')}]`);
       });
       emit('final_audited', { statements: finalAudit });
       coverage = assessCoverage(plan.criteria, reviews.at(-1)?.criterionChecks ?? [], new Set(finalAudit.filter(s => s.accepted).flatMap(s => s.claimIds)), new Set(graph.claims.keys()));
       if (coverage.some(c => c.status !== 'covered')) limitations.push('One or more acceptance criteria are incomplete or not assessed; inspect the coverage record.');
       answer = accepted.join('\n\n') || 'No supported answer could be established within this run.';
+      const gaps = coverage.filter(c => c.status !== 'covered').map(c => `- ${c.criterion}: ${c.reason}`);
+      if (gaps.length) answer += `\n\nEvidence gaps:\n${gaps.join('\n')}`;
       if (finalAudit.some(v => !v.accepted)) limitations.push('Final audit withheld one or more unsupported statements.');
       if (!accepted.length) limitations.push('No final statement passed the configured checks.');
     }

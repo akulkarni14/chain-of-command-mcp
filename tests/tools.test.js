@@ -103,6 +103,8 @@ test('Exa search is optional, bounded and keeps its key in the request header', 
   assert.equal(body.numResults, 3);
   assert.equal(body.contents.text.maxCharacters, 1000);
   assert.equal(result.resultCount, 1);
+  assert.equal(result.documents.length, 1);
+  assert.equal(result.documents[0].url, 'https://example.com/report');
   assert.match(result.text, /https:\/\/example\.com\/report/);
   assert.match(result.text, /20 users/);
   assert.ok(!JSON.stringify(result).includes('exa-secret'));
@@ -123,7 +125,11 @@ test('Exa tool output becomes citable evidence without exposing credentials', as
 
 test('a source-free task can complete with reviewed Exa evidence', async () => {
   const tools = new ResearchTools({ exaApiKey: 'exa-secret', exaSearchImpl: async () => ({
-    text: 'Result 1\nURL: https://example.com/report\nText: The pilot enrolled 20 users.', resultCount: 1,
+    text: 'Result 1\nURL: https://example.com/report\nText: The pilot enrolled 20 users.',
+    documents: [
+      { text: 'Result 1\nURL: https://example.com/report\nText: The pilot enrolled 20 users.', url: 'https://example.com/report' },
+      { text: 'Result 2\nURL: https://example.com/follow-up\nText: The pilot lasted 4 weeks.', url: 'https://example.com/follow-up' },
+    ], resultCount: 2,
   }) });
   const model = { complete: async request => {
     if (request.stage === 'planner') return { value: { criteria: ['Report the pilot size'], tasks: [{ id: 'research', role: 'Researcher', instruction: 'Find the pilot size', dependsOn: [] }] } };
@@ -140,6 +146,9 @@ test('a source-free task can complete with reviewed Exa evidence', async () => {
   const result = await runTask({ prompt: 'How many users were in the pilot?', sources: [], limits: { maxAgents: 1, maxRepairRounds: 0, maxMessageRounds: 0 } }, model, undefined, undefined, { tools });
   assert.equal(result.status, 'completed');
   assert.equal(result.usage.toolCalls, 1);
+  assert.equal(result.sources.length, 2);
+  assert.match(result.sources[0].id, /^tool_[0-9a-f-]+_1$/);
+  assert.match(result.sources[1].id, /^tool_[0-9a-f-]+_2$/);
   assert.equal(result.toolHistory[0].request.name, 'exa_search');
   assert.equal(result.evidence[0].status, 'supported');
   assert.equal(result.finalAudit[0].accepted, true);

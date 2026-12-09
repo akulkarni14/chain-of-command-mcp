@@ -82,17 +82,17 @@ export async function searchExa(query, { apiKey, signal, fetchImpl = fetch }) {
   let payload;
   try { payload = JSON.parse(raw); } catch { throw new Error('Exa returned invalid JSON'); }
   if (!Array.isArray(payload.results)) throw new Error('Exa returned no result list');
-  const entries = payload.results.slice(0, 3).flatMap((result, index) => {
+  const documents = payload.results.slice(0, 3).flatMap((result, index) => {
     let url;
     try { url = new URL(result.url); } catch { return []; }
     if (url.protocol !== 'https:' || url.username || url.password) return [];
     const content = result.text ?? result.contents?.text ?? (Array.isArray(result.highlights) ? result.highlights.join(' ') : '');
     if (typeof content !== 'string' || !content.trim()) return [];
     const title = typeof result.title === 'string' ? result.title.replace(/\s+/g, ' ').trim() : 'Untitled';
-    return [`Result ${index + 1}\nTitle: ${title}\nURL: ${url.href}\nText: ${content.replace(/\s+/g, ' ').trim()}`];
+    return [{ text: `Result ${index + 1}\nTitle: ${title}\nURL: ${url.href}\nText: ${content.replace(/\s+/g, ' ').trim()}`, url: url.href }];
   });
-  if (!entries.length) throw new Error('Exa returned no readable HTTPS results');
-  return { text: entries.join('\n\n').slice(0, 5000), resultCount: entries.length };
+  if (!documents.length) throw new Error('Exa returned no readable HTTPS results');
+  return { text: documents.map(document => document.text).join('\n\n').slice(0, 5000), documents, resultCount: documents.length };
 }
 
 export class ResearchTools {
