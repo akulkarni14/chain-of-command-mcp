@@ -156,6 +156,18 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
     }
   }
   const context = () => ({ prompt, sources, criteria: plan.criteria, plan: plan.tasks });
+  function fallbackCriteria(request) {
+    const lead = request.split(/\.(?=\s|$)/, 1)[0].trim();
+    const criteria = [lead || request];
+    const analyze = request.match(/\banaly[sz]e\s+(.+?)(?=\.\s*(?:recommend|produce|provide|return)\b|$)/i);
+    if (analyze) {
+      const items = analyze[1].replace(/,?\s+and\s+/gi, ', ').split(',').map(item => item.trim()).filter(item => item.length > 2);
+      if (items.length > 1) criteria.push(...items.map(item => `Analyze ${item}`));
+    }
+    const recommend = request.match(/\b(recommend|propose)\s+(.+?)(?:\.|$)/i);
+    if (recommend) criteria.push(`${recommend[1][0].toUpperCase()}${recommend[1].slice(1)} ${recommend[2].trim()}`);
+    return [...new Set(criteria)].slice(0, 20);
+  }
   async function work(task, feedback) {
     taskStates[task.id] = 'running';
     const inbox = messages.filter(m => m.to === task.id && !m.delivered);
@@ -335,7 +347,7 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
         const invalidPlanFormat = error instanceof z.ZodError || (error instanceof ModelError && error.format);
         if (!invalidPlanFormat) throw error;
         plan = constrainedPlanSchema.parse({
-          criteria: [prompt],
+          criteria: fallbackCriteria(prompt),
           tasks: [{
             id: 'task1',
             role: 'Consolidated Research and Analysis Specialist',
@@ -469,7 +481,7 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       }
       const draft = await call('synthesizer', {
         ...context(), claims: graph.snapshot(), coverage,
-        instruction: `Produce individually auditable statements with claim IDs. Use only ${ablation === 'no_review' ? 'unchecked' : 'supported'} claims. For each covered criterion, preserve the meaning of its supporting claims in the final statements and cite those claim IDs. Do not add unrelated references merely to satisfy coverage. Omit unsupported assertions. Use an empty statements array if nothing can be established.`,
+        instruction: `Produce a complete, detailed report as individually auditable criterion statements with claim IDs. Use only ${ablation === 'no_review' ? 'unchecked' : 'supported'} claims. For every covered criterion, use every relevant supporting claim and write 2-4 sentences: give the finding, explain its practical implication or trade-off, and preserve important conditions. Bounded interpretations and recommendations are useful only when they follow from the cited claims; label them as assessments or recommendations. Never invent costs, performance, risks, deployments, dates or outcomes. Cite all claims needed for the whole statement. Do not add unrelated references merely to satisfy coverage, do not combine criteria, and omit unsupported assertions. Use an empty statements array if nothing can be established.`,
       }, synthesisSchema, false);
       // Free-form limitations are kept in the record, never mixed into the audited answer.
       limitations.push(...draft.limitations);
@@ -514,10 +526,14 @@ export async function runTask(rawInput, model, onProgress = () => {}, externalSi
       });
       emit('final_audited', { statements: finalAudit });
       coverage = assessCoverage(plan.criteria, reviews.at(-1)?.criterionChecks ?? [], new Set(finalAudit.filter(s => s.accepted).flatMap(s => s.claimIds)), new Set(graph.claims.keys()));
-      if (coverage.some(c => c.status !== 'covered')) limitations.push('One or more acceptance criteria are incomplete or not assessed; inspect the coverage record.');
       answer = accepted.join('\n\n') || 'No supported answer could be established within this run.';
       const gaps = coverage.filter(c => c.status !== 'covered').map(c => `- ${c.criterion}: ${c.reason}`);
       if (gaps.length) answer += `\n\nEvidence gaps:\n${gaps.join('\n')}`;
+      // Keep the final answer useful when the evidence is uneven: expose the
+      // reviewer's status for every requested criterion instead of silently
+      // dropping unresolved parts of the user's task.
+      const coverageReport = coverage.map(c => `- ${c.criterion}${c.status === 'covered' ? '' : ` — ${c.reason}`}`);
+      if (coverageReport.length) answer += `\n\nCriterion coverage:\n${coverageReport.join('\n')}`;
       if (finalAudit.some(v => !v.accepted)) limitations.push('Final audit withheld one or more unsupported statements.');
       if (!accepted.length) limitations.push('No final statement passed the configured checks.');
     }

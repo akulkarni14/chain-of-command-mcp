@@ -17,7 +17,7 @@ test('coverage rejects invented references and never treats omitted checks as co
 test('final audit rejection also removes acceptance-criterion coverage', async () => {
   const fixture = new DemoModel();
   const result = await runTask(demoInput, { complete: async req => {
-    if (req.stage === 'final_auditor') return { value: { verdicts: req.context.statements.map((_, index) => ({ index, supported: false, reason: 'Not established.' })) } };
+    if (req.stage === 'final_auditor') return { value: { verdicts: req.context.statements.map((_, index) => ({ index, supported: false, reason: 'Unsupported by the supplied evidence.' })) } };
     return fixture.complete(req);
   } });
   assert.equal(result.status, 'completed');

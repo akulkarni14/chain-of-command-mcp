@@ -9,7 +9,12 @@ function excerptContract(context, schema) {
   const finding = contract.properties?.claims ? contract : contract.anyOf?.find(branch => branch.properties?.claims);
   if (!finding || !context.sources?.length) return { context, schema };
   const excerpts = new Map();
-  const sources = context.sources.map(({ text, ...source }) => ({ ...source, excerpts: (text.match(/[^\r\n]+/g) ?? []).flatMap(line => {
+  const sources = context.sources.map(({ text, ...source }) => ({ ...source, excerpts: (text.match(/[^\r\n]+/g) ?? [])
+    // Search adapters prepend result labels, titles and URLs. They are useful
+    // metadata, but make poor premises and local models often select the first
+    // line instead of the substantive evidence below it.
+    .filter(line => !/^\s*(?:result\s+\d+|title\s*:|url\s*:|authors?\b|updated\s+on\s*:)/i.test(line.trim()))
+    .flatMap(line => {
     const parts = [];
     for (let start = 0; start < line.length;) {
       let end = Math.min(start + 600, line.length);
@@ -91,7 +96,7 @@ function criterionSynthesisContract(context, schema) {
   contract.properties.statements = {
     type: 'object', additionalProperties: false, required: slots.map(slot => slot.key),
     properties: Object.fromEntries(slots.map(slot => [slot.key, {
-      description: `Answer this criterion: ${slot.criterion}. Use only these reviewed claims: ${slot.claimIds.join(', ')}. Return null if you cannot preserve their meaning and qualifiers.`,
+      description: `Answer this criterion: ${slot.criterion}. Use every relevant reviewed claim listed here: ${slot.claimIds.join(', ')}. Write a self-contained mini-section of 2-4 sentences: state the finding, explain its practical implication or trade-off, and preserve important conditions. A bounded inference is allowed only when it follows from the claims; label it as an implication, assessment, or recommendation. Never invent costs, performance, risks, deployments, dates or outcomes. Return null when the claims cannot support a useful scoped answer.`,
       anyOf: [{ $ref: '#/$defs/coc_statement' }, { type: 'null' }],
     }])),
   };
@@ -248,7 +253,7 @@ export class ChatModel {
       for (const value of Object.values(node)) if (Array.isArray(value)) value.forEach(normalize); else normalize(value);
     };
     if (strictOnWire) normalize(wireSchema);
-    const localGuidance = this.provider === 'ollama' ? ` Keep the response concise enough to finish within ${maxOutputTokens} tokens. Do not repeat the task or source documents in summaries. Planner: obey maxAgents, combining related responsibilities if needed. Specialist: use 2-4 substantial claims with evidence; include a brief summary only if the schema has that field. Answer the task; do not restate instructions as claims. Claims derived directly from sources have dependsOn: []; claim dependencies must use existing taskId:claimId references, never bare task IDs. Synthesizer: write one focused statement for the assigned criterion slot; never return a numbered report covering other criteria, and never mention claim IDs that are not assigned to that statement. Reviewer and auditor: use short reasons but assess every item.` : '';
+    const localGuidance = this.provider === 'ollama' ? ` Keep the response concise enough to finish within ${maxOutputTokens} tokens. Do not repeat the task or source documents in summaries. Planner: obey maxAgents, combining related responsibilities if needed. Specialist: use 2-4 substantial claims with evidence; include a brief summary only if the schema has that field. Answer the task; do not restate instructions as claims. Claims derived directly from sources have dependsOn: []; claim dependencies must use existing taskId:claimId references, never bare task IDs. Synthesizer: write a complete 2-4 sentence mini-section for every assigned criterion, using every relevant assigned claim and explaining the supported practical implication or trade-off. Keep each statement focused on its own criterion; never return a numbered report covering other criteria, never omit a covered criterion, and never mention claim IDs that are not assigned to that statement. Reviewer and auditor: use short reasons but assess every item.` : '';
     const requiredKeys = responseSchema?.required;
     const roleGuidance = context.crewAgent?.responsibility ? ` Persistent role responsibility: ${context.crewAgent.responsibility} Assessments must cite source evidence just like facts, including sources for the user's constraints. Source-backed premises are not assumptions. Claims with unresolved assumptions cannot be released: omit them and explain missing evidence in summary. For bounded recommendations, state explicit decision conditions in the assessment text and return assumptions: []. Do not copy a prior finding as your answer.` : '';
     const wirePrompt = roleGuidance + systemPrompt(stage, schema) + localGuidance + (this.provider === 'ollama' && requiredKeys ? ` Your answer MUST contain these top-level fields: ${requiredKeys.join(', ')}. Populate every field, including criteria for a plan. Return answer data, never schema definitions.` : '') + (compact.researchSlots?.length ? ' Research transport: claims is an object keyed by source ID. Independently consider every source; select one relevant excerpt ID from that source or null if irrelevant. The application copies the selected excerpt verbatim as a premise with a stable ID. Do not generate claim text or recommendations; Analysis interprets the premises.' : compact.extractiveResearch ? ' Research transport: select relevant factual excerpts covering every alternative and constraint. Each claim contains only id and evidence with exactly one excerpt ID. The application copies that excerpt verbatim as the premise; do not generate claim text or recommendations. Analysis will interpret the selected premises.' : compact.excerpts ? ' Transport rule: each claim.evidence is an array of excerpt IDs (e1, e2, etc.) selected from sources. The application expands those IDs to the exact source quotations before review. Cite all excerpts needed to support the entire claim. Do not copy quotation text into evidence. For directly source-backed claims use dependsOn: []; other dependencies must be full IDs of previously established claims from other tasks, never local IDs.' : '') + (wrapped

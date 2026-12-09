@@ -79,7 +79,11 @@ function render(result, progress) {
   $('answer').textContent = result.answer || 'The team is working. Follow its progress in Activity.';
   $('limitations').replaceChildren(...(result.limitations || []).map(text => element('li', text)));
   $('coverage').replaceChildren(); $('coverage-section').hidden = !result.coverage?.length;
-  for (const criterion of result.coverage || []) $('coverage').append(element('li', `${criterion.status === 'covered' ? 'Covered' : criterion.status === 'incomplete' ? 'Incomplete' : 'Not assessed'}: ${criterion.criterion}`));
+  for (const criterion of result.coverage || []) {
+    const row = element('li', criterion.criterion);
+    row.dataset.status = criterion.status;
+    $('coverage').append(row);
+  }
   renderEvidence(result.evidence, result.sources);
   $('record').textContent = JSON.stringify(result, null, 2);
   $('copy').disabled = !result.answer; $('export').disabled = !result.answer;
