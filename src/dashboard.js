@@ -8,6 +8,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createServer } from './server.js';
 import { JobStore } from './store.js';
 import { DemoModel, demoInput } from './demo-model.js';
+import { errorDetails, logEvent } from './logging.js';
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -23,29 +24,75 @@ function timeoutFetch(timeoutMs) {
   };
 }
 
-function mcpRequestError(cause) {
+function numericHttpStatus(error) {
+  return Number.isInteger(error?.code) && error.code >= 100 && error.code <= 599 ? error.code : undefined;
+}
+
+function networkCode(error) {
+  const code = error?.code ?? error?.cause?.code ?? error?.cause?.cause?.code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,30}$/.test(code) ? code : undefined;
+}
+
+function retryableMcpFailure(error) {
+  const status = numericHttpStatus(error);
+  if (status !== undefined) return [408, 425, 429, 500, 502, 503, 504].includes(status);
+  return ['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(networkCode(error)) || error?.name === 'AbortError' || error?.name === 'TimeoutError';
+}
+
+function mcpDiagnostics(error, endpoint, phase, attempt, attempts) {
+  const httpStatus = numericHttpStatus(error);
+  return {
+    phase,
+    attempt,
+    attempts,
+    endpointHost: endpoint.hostname,
+    endpointPath: endpoint.pathname,
+    ...(httpStatus === undefined ? {} : { httpStatus }),
+    ...(networkCode(error) ? { networkCode: networkCode(error) } : {}),
+    retryable: retryableMcpFailure(error),
+  };
+}
+
+function mcpRequestError(cause, diagnostics = {}) {
   const error = new Error('Remote MCP server request failed');
   error.status = 502;
   error.cause = cause;
+  error.mcpDiagnostics = diagnostics;
   return error;
 }
 
-export async function createDashboard({ model, modelName, demo = false, mcpUrl = process.env.MCP_SERVER_URL, mcpTimeoutMs = Number(process.env.MCP_CLIENT_TIMEOUT_MS || 30000), store, tools, port = 0, host = '127.0.0.1', publicOrigin } = {}) {
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+export async function createDashboard({ model, modelName, demo = false, mcpUrl = process.env.MCP_SERVER_URL, mcpTimeoutMs = Number(process.env.MCP_CLIENT_TIMEOUT_MS || 30000), mcpConnectRetries = Number(process.env.MCP_CONNECT_RETRIES || 2), mcpConnectRetryDelayMs = Number(process.env.MCP_CONNECT_RETRY_DELAY_MS || 500), store, tools, port = 0, host = '127.0.0.1', publicOrigin } = {}) {
   const remote = !demo && Boolean(mcpUrl);
   const configured = demo || remote || Boolean(model);
   mcpTimeoutMs = Number.isFinite(mcpTimeoutMs) && mcpTimeoutMs > 0 ? Math.floor(mcpTimeoutMs) : 30000;
+  mcpConnectRetries = Number.isFinite(mcpConnectRetries) && mcpConnectRetries >= 0 ? Math.min(5, Math.floor(mcpConnectRetries)) : 2;
+  mcpConnectRetryDelayMs = Number.isFinite(mcpConnectRetryDelayMs) && mcpConnectRetryDelayMs >= 0 ? Math.min(5000, Math.floor(mcpConnectRetryDelayMs)) : 500;
   let mcp;
   let transport;
-  const client = new Client({ name: 'dashboard-remote-client', version: '0.5.0' });
+  let endpoint;
+  let client;
   if (remote) {
-    let endpoint;
     try { endpoint = new URL(mcpUrl); }
     catch (error) { throw Object.assign(new Error('MCP_SERVER_URL must be a valid HTTP(S) URL'), { cause: error }); }
     if (!['http:', 'https:'].includes(endpoint.protocol)) throw new Error('MCP_SERVER_URL must use HTTP or HTTPS');
-    transport = new StreamableHTTPClientTransport(endpoint, { fetch: timeoutFetch(mcpTimeoutMs) });
-    try { await client.connect(transport); }
-    catch (error) { await client.close().catch(() => {}); throw mcpRequestError(error); }
+    const attempts = mcpConnectRetries + 1;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      client = new Client({ name: 'dashboard-remote-client', version: '0.5.0' });
+      transport = new StreamableHTTPClientTransport(endpoint, { fetch: timeoutFetch(mcpTimeoutMs) });
+      try {
+        await client.connect(transport);
+        break;
+      } catch (error) {
+        const diagnostics = mcpDiagnostics(error, endpoint, 'initialize', attempt, attempts);
+        await client.close().catch(() => {});
+        if (!diagnostics.retryable || attempt === attempts) throw mcpRequestError(error, diagnostics);
+        await sleep(mcpConnectRetryDelayMs * (2 ** (attempt - 1)));
+      }
+    }
   } else {
+    client = new Client({ name: 'dashboard-remote-client', version: '0.5.0' });
     mcp = createServer(model, { store, tools, modelFactory: demo ? () => new DemoModel() : undefined });
     const [a, b] = InMemoryTransport.createLinkedPair();
     await mcp.connect(b); await client.connect(a);
@@ -56,7 +103,7 @@ export async function createDashboard({ model, modelName, demo = false, mcpUrl =
   const call = async (name, args = {}) => {
     let result;
     try { result = await client.callTool({ name, arguments: args }); }
-    catch (error) { throw remote ? mcpRequestError(error) : error; }
+    catch (error) { throw remote ? mcpRequestError(error, { phase: 'tool_call', endpointHost: endpoint?.hostname, endpointPath: endpoint?.pathname }) : error; }
     if (result.isError) throw remote ? mcpRequestError() : Object.assign(new Error(result.content?.[0]?.text || 'Task operation failed'), { status: 400 });
     try { return JSON.parse(result.content?.[0]?.text ?? ''); }
     catch (error) { throw remote ? mcpRequestError(error) : Object.assign(new Error('Invalid task response'), { status: 502, cause: error }); }
@@ -144,5 +191,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     });
     console.log(`Chain of Command: ${app.origin} (${demo ? 'offline demo' : process.env.MCP_SERVER_URL ? 'remote MCP server' : 'MCP server not configured'})`);
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => { await app.close(); process.exit(0); });
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) {
+    logEvent('dashboard_start_failed', { phase: 'dashboard_initialization', ...errorDetails(error), ...(error.mcpDiagnostics ?? {}) }, 'error');
+    process.exitCode = 1;
+  }
 }

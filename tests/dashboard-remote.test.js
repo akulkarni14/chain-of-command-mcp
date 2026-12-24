@@ -65,9 +65,45 @@ test('dashboard bounds remote MCP connection timeouts and redacts upstream detai
   await new Promise((resolve, reject) => { upstream.once('error', reject); upstream.listen(0, '127.0.0.1', resolve); });
   t.after(() => upstream.close());
   const endpoint = `http://127.0.0.1:${upstream.address().port}/mcp`;
-  await assert.rejects(createDashboard({ mcpUrl: endpoint, mcpTimeoutMs: 25, port: 0, host: '127.0.0.1' }), error => {
+  await assert.rejects(createDashboard({ mcpUrl: endpoint, mcpTimeoutMs: 25, mcpConnectRetries: 0, port: 0, host: '127.0.0.1' }), error => {
     assert.equal(error.status, 502);
+    assert.equal(error.mcpDiagnostics.phase, 'initialize');
+    assert.equal(error.mcpDiagnostics.attempt, 1);
     assert.equal(error.message, 'Remote MCP server request failed');
     return true;
   });
+});
+
+test('dashboard retries a transient MCP initialization response and preserves the session', async t => {
+  const mcp = await createHttpServer({ model: new DemoModel(), store: memoryStore(), port: 0, host: '127.0.0.1' });
+  let requests = 0;
+  const proxy = http.createServer(async (request, response) => {
+    requests++;
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (requests === 1) { response.writeHead(503); return response.end('temporary upstream failure'); }
+    const upstream = await fetch(`${mcp.origin}/mcp`, { method: request.method, headers: request.headers, body: chunks.length ? Buffer.concat(chunks) : undefined });
+    response.writeHead(upstream.status, Object.fromEntries(upstream.headers));
+    response.end(Buffer.from(await upstream.arrayBuffer()));
+  });
+  await new Promise((resolve, reject) => { proxy.once('error', reject); proxy.listen(0, '127.0.0.1', resolve); });
+  const dashboard = await createDashboard({ mcpUrl: `http://127.0.0.1:${proxy.address().port}/mcp`, mcpConnectRetries: 1, mcpConnectRetryDelayMs: 1, port: 0, host: '127.0.0.1' });
+  t.after(async () => { await dashboard.close(); await proxy.close(); await mcp.close(); });
+  assert.ok(requests >= 2);
+  const config = await (await fetch(`${dashboard.origin}/api/config`)).json();
+  assert.equal(config.configured, true);
+});
+
+test('dashboard does not retry a non-transient MCP initialization response', async t => {
+  let requests = 0;
+  const upstream = http.createServer((request, response) => { requests++; response.writeHead(404, { 'Content-Type': 'text/plain' }); response.end('not an MCP endpoint'); });
+  await new Promise((resolve, reject) => { upstream.once('error', reject); upstream.listen(0, '127.0.0.1', resolve); });
+  t.after(() => upstream.close());
+  await assert.rejects(createDashboard({ mcpUrl: `http://127.0.0.1:${upstream.address().port}/wrong`, mcpConnectRetries: 3, mcpConnectRetryDelayMs: 1, port: 0, host: '127.0.0.1' }), error => {
+    assert.equal(error.mcpDiagnostics.httpStatus, 404);
+    assert.equal(error.mcpDiagnostics.retryable, false);
+    assert.equal(error.mcpDiagnostics.attempt, 1);
+    return true;
+  });
+  assert.equal(requests, 1);
 });
