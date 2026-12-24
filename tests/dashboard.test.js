@@ -19,11 +19,12 @@ async function finished(origin, id) {
   throw new Error('Task did not finish');
 }
 
-test('dashboard serves local assets, submits demo tasks and returns audited results', async t => {
+test('dashboard serves the root UI and static assets, submits demo tasks and returns audited results', async t => {
   const app = await setup(t, { demo: true });
-  const page = await fetch(app.origin);
+  const page = await fetch(`${app.origin}/`);
   assert.equal(page.status, 200); assert.match(await page.text(), /Set the task/);
   assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.equal((await fetch(`${app.origin}/index.html`)).status, 200);
   assert.equal((await fetch(app.origin + '/app.js')).status, 200);
   assert.equal((await fetch(app.origin + '/style.css')).status, 200);
   assert.equal(app.config.demo, true);
