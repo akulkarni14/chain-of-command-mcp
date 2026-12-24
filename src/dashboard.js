@@ -15,7 +15,7 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
-export async function createDashboard({ model, modelName, demo = false, store, tools, port = 0 } = {}) {
+export async function createDashboard({ model, modelName, demo = false, store, tools, port = 0, host = '127.0.0.1', publicOrigin } = {}) {
   const configured = demo || Boolean(model);
   const mcp = createServer(model, { store, tools, modelFactory: demo ? () => new DemoModel() : undefined });
   const client = new Client({ name: 'local-dashboard', version: '0.3.0' });
@@ -38,8 +38,12 @@ export async function createDashboard({ model, modelName, demo = false, store, t
       res.end(typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(value));
     };
     try {
-      // Loopback binding plus exact Host/Origin checks prevent cross-site requests and DNS rebinding.
-      if (`http://${req.headers.host}` !== origin || (req.headers.origin && req.headers.origin !== origin)) return send(403, { error: 'Local origin required' });
+      // Same-origin checks protect the session token. Render deployments set a
+      // public HTTPS origin explicitly; local development keeps the loopback
+      // origin generated after binding.
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || (host === '127.0.0.1' ? 'http' : 'https')).split(',')[0].trim();
+      const requestOrigin = `${forwardedProto}://${req.headers.host}`;
+      if (requestOrigin !== origin || (req.headers.origin && req.headers.origin !== origin)) return send(403, { error: 'Origin is not allowed' });
       const url = new URL(req.url, origin);
       if (req.method === 'GET' && assets.has(url.pathname)) {
         const [name, type] = assets.get(url.pathname);
@@ -72,9 +76,9 @@ export async function createDashboard({ model, modelName, demo = false, store, t
   });
   server.requestTimeout = 15000; server.headersTimeout = 10000;
   try {
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   } catch (error) { await client.close(); await mcp.close(); throw error; }
-  origin = `http://127.0.0.1:${server.address().port}`;
+  origin = publicOrigin || `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${server.address().port}`;
   return { origin, close: async () => {
     const { tasks } = await call('list_tasks');
     for (const task of tasks.filter(t => t.status === 'running')) await call('cancel_task', { taskId: task.taskId });
@@ -103,6 +107,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       store: new JobStore(process.env.DASHBOARD_DATA_DIR || fileURLToPath(new URL(`../.data/dashboard-${demo ? 'demo' : 'live'}`, import.meta.url))),
       tools: new ResearchTools({ allowedHosts: (process.env.RESEARCH_ALLOWED_HOSTS ?? '').split(',') }),
       port: Number(process.env.PORT || 4310),
+      host: process.env.DASHBOARD_HOST || '127.0.0.1',
+      publicOrigin: process.env.DASHBOARD_PUBLIC_ORIGIN,
     });
     console.log(`Chain of Command: ${app.origin} (${demo ? 'offline demo' : model ? 'live model' : 'model not configured'})`);
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => { await app.close(); process.exit(0); });
