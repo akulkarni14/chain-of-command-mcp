@@ -2,12 +2,14 @@
 
 A backend for the accompanying abstract: a lead plans a team, specialists work in parallel, reviewers challenge claims, and failed findings trigger selective repair. Version 0.5 adds budget reservations for finalization, targeted requirement repair, stalled-repair detection, transport recovery and paired benchmark reporting.
 
+This repository contains the MCP server, dashboard, Node orchestration engine, and optional CrewAI execution worker. Start with [CONTRIBUTING.md](CONTRIBUTING.md) for setup and contribution rules; see [CREWAI_RUN.md](CREWAI_RUN.md) for the Python worker.
+
 ## Connect to the public MCP server
 
 The deployed server is available over unauthenticated HTTPS Streamable HTTP at:
 
 ```text
-https://chain-of-command-mcp.onrender.com/mcp
+https://chain-of-command-mcp-1.onrender.com/mcp
 ```
 
 Add that URL as a remote MCP server in an MCP-compatible assistant. MCP clients need no local Node.js process, API key, password, or authentication token. The hosted server handles MCP transport, task orchestration, persistence, and Groq inference.
@@ -38,6 +40,27 @@ Example submission:
 ```
 
 The mode defaults to team; use baseline for one agent. baselinePasses permits bounded self-refinement. The ablation option accepts none, no_review, or no_repair for experiments.
+
+## Architecture
+
+Production task execution has one orchestration boundary:
+
+```text
+Browser -> Dashboard service -> Streamable HTTP MCP server -> Node workflow
+                                                |-> Groq
+                                                |-> Exa (optional)
+                                                |-> CrewAI worker (optional)
+```
+
+The dashboard is a client of the remote MCP server. It does not run a second planner, call Groq directly, or call Exa from the browser. The MCP service owns provider credentials, task persistence, orchestration, evidence validation, review, final auditing, budgets and cancellation. The dashboard owns the user interface, login/session protection, same-origin checks and MCP request proxying.
+
+| Component | Deployment responsibility | Secrets allowed |
+| --- | --- | --- |
+| MCP server (`npm.cmd run start:http`) | MCP transport and all task execution | `GROQ_*`, `EXA_API_KEY`, model settings |
+| Dashboard (`npm.cmd run dashboard`) | Browser UI and remote MCP client | `MCP_SERVER_URL`, dashboard settings only |
+| Browser | Submit tasks and display results | No provider credentials |
+
+For a local-only demo, `npm.cmd run dashboard:demo` uses the scripted in-memory model. That mode is intentionally separate from production remote MCP execution.
 
 
 ## CrewAI integration
@@ -248,6 +271,25 @@ The dashboard binds to 127.0.0.1 by default and validates Host, Origin and write
 ### Deploy the dashboard on Render
 
 The frontend is compatible with a Render Web Service after setting the public host variables above. Create a second Render service from this repository, use Node 22, set the build command to `npm ci`, and set the start command to `npm run dashboard`. Add `DASHBOARD_HOST=0.0.0.0`, `DASHBOARD_PUBLIC_ORIGIN=https://<dashboard-service>.onrender.com`, and `MCP_SERVER_URL=https://<mcp-service>.onrender.com/mcp`. Do not add Groq, Exa or model-provider credentials to the dashboard service. Set `PORT` only if Render supplies a different port; the process reads Render's `PORT` automatically. Deploy the MCP service separately with `npm run start:http` and configure its provider credentials there.
+
+Use these service-specific settings on Render:
+
+| MCP service | Dashboard service |
+| --- | --- |
+| `GROQ_API_KEY` (secret) | `MCP_SERVER_URL=https://chain-of-command-mcp-1.onrender.com/mcp` |
+| `GROQ_MODEL` (optional) | `DASHBOARD_HOST=0.0.0.0` |
+| `GROQ_API_KEY_BACKUP` and `GROQ_API_KEY_BACKUP_2` (optional) | `DASHBOARD_PUBLIC_ORIGIN=https://chain-of-command-dashboard.onrender.com` |
+| `EXA_API_KEY` (optional) | `MCP_CLIENT_TIMEOUT_MS=30000` (optional) |
+| `RESEARCH_ALLOWED_HOSTS` (optional) | `MCP_CONNECT_RETRIES=2` and `MCP_CONNECT_RETRY_DELAY_MS=500` (optional) |
+
+The dashboard starts by performing an MCP `initialize` handshake over `POST /mcp`. It retries transient connection failures and reports a sanitized `dashboard_start_failed` event with the phase, HTTP status and endpoint host in Render logs. The browser should use the dashboard URL; opening `/mcp` directly in a browser is not an MCP client workflow.
+
+### Troubleshooting
+
+- **Dashboard says `Remote MCP server request failed`:** confirm the dashboard `MCP_SERVER_URL` ends in `/mcp`, the MCP service is running, and the dashboard log's `phase`, `httpStatus` or `networkCode`. Increase `MCP_CLIENT_TIMEOUT_MS` only when the MCP service is reachable but slow.
+- **Dashboard returns 503 for task requests:** `MCP_SERVER_URL` is missing or the remote MCP session has not initialized. Set the variable on the Dashboard service and redeploy.
+- **MCP root URL returns 404:** use `/mcp` for Streamable HTTP and `/health` for a health check. The dashboard root is the browser UI.
+- **Origin is not allowed:** set `DASHBOARD_PUBLIC_ORIGIN` to the exact browser origin, including `https://` and the Render hostname. Do not allow every origin.
 
 Browser preview automation was unavailable during implementation. HTTP integration tests cover serving assets, submission, results, cancellation and access checks; visual and interactive browser QA remains to be performed on the local page.
 
