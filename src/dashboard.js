@@ -4,10 +4,9 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createServer } from './server.js';
-import { ChatModel } from './model.js';
 import { JobStore } from './store.js';
-import { ResearchTools } from './tools.js';
 import { DemoModel, demoInput } from './demo-model.js';
 
 const assets = new Map([
@@ -16,18 +15,51 @@ const assets = new Map([
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
 ]);
-export async function createDashboard({ model, modelName, demo = false, store, tools, port = 0, host = '127.0.0.1', publicOrigin } = {}) {
-  const configured = demo || Boolean(model);
-  const mcp = createServer(model, { store, tools, modelFactory: demo ? () => new DemoModel() : undefined });
-  const client = new Client({ name: 'local-dashboard', version: '0.3.0' });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await mcp.connect(b); await client.connect(a);
+function timeoutFetch(timeoutMs) {
+  return (url, init = {}) => {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+    return fetch(url, { ...init, signal });
+  };
+}
+
+function mcpRequestError(cause) {
+  const error = new Error('Remote MCP server request failed');
+  error.status = 502;
+  error.cause = cause;
+  return error;
+}
+
+export async function createDashboard({ model, modelName, demo = false, mcpUrl = process.env.MCP_SERVER_URL, mcpTimeoutMs = Number(process.env.MCP_CLIENT_TIMEOUT_MS || 30000), store, tools, port = 0, host = '127.0.0.1', publicOrigin } = {}) {
+  const remote = !demo && Boolean(mcpUrl);
+  const configured = demo || remote || Boolean(model);
+  mcpTimeoutMs = Number.isFinite(mcpTimeoutMs) && mcpTimeoutMs > 0 ? Math.floor(mcpTimeoutMs) : 30000;
+  let mcp;
+  let transport;
+  const client = new Client({ name: 'dashboard-remote-client', version: '0.5.0' });
+  if (remote) {
+    let endpoint;
+    try { endpoint = new URL(mcpUrl); }
+    catch (error) { throw Object.assign(new Error('MCP_SERVER_URL must be a valid HTTP(S) URL'), { cause: error }); }
+    if (!['http:', 'https:'].includes(endpoint.protocol)) throw new Error('MCP_SERVER_URL must use HTTP or HTTPS');
+    transport = new StreamableHTTPClientTransport(endpoint, { fetch: timeoutFetch(mcpTimeoutMs) });
+    try { await client.connect(transport); }
+    catch (error) { await client.close().catch(() => {}); throw mcpRequestError(error); }
+  } else {
+    mcp = createServer(model, { store, tools, modelFactory: demo ? () => new DemoModel() : undefined });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await mcp.connect(b); await client.connect(a);
+  }
   const token = randomBytes(32).toString('hex');
+  const ownedTasks = new Set();
   let origin;
   const call = async (name, args = {}) => {
-    const result = await client.callTool({ name, arguments: args });
-    if (result.isError) { const error = new Error(result.content?.[0]?.text || 'Task operation failed'); error.status = 400; throw error; }
-    return JSON.parse(result.content[0].text);
+    let result;
+    try { result = await client.callTool({ name, arguments: args }); }
+    catch (error) { throw remote ? mcpRequestError(error) : error; }
+    if (result.isError) throw remote ? mcpRequestError() : Object.assign(new Error(result.content?.[0]?.text || 'Task operation failed'), { status: 400 });
+    try { return JSON.parse(result.content?.[0]?.text ?? ''); }
+    catch (error) { throw remote ? mcpRequestError(error) : Object.assign(new Error('Invalid task response'), { status: 502, cause: error }); }
   };
   const server = http.createServer(async (req, res) => {
     const send = (status, value, type = 'application/json; charset=utf-8') => {
@@ -50,15 +82,22 @@ export async function createDashboard({ model, modelName, demo = false, store, t
         const [name, type] = assets.get(url.pathname);
         return send(200, await readFile(new URL(`../web/${name}`, import.meta.url)), type);
       }
-      if (req.method === 'GET' && url.pathname === '/api/config') return send(200, { token, demo, configured, modelName: demo ? 'Scripted demo' : modelName ?? 'Not configured', demoInput });
+      if (req.method === 'GET' && url.pathname === '/api/config') return send(200, { token, demo, configured, modelName: demo ? 'Scripted demo' : remote ? 'Remote MCP server' : modelName ?? 'Not configured', demoInput });
       if (req.method === 'GET' && url.pathname === '/api/tasks') return send(200, await call('list_tasks'));
-      const match = /^\/api\/tasks\/([a-f0-9-]{36})(?:\/(progress|cancel))?$/.exec(url.pathname);
-      if (req.method === 'GET' && match && match[2] !== 'cancel') return send(200, { ...await call(match[2] === 'progress' ? 'get_task_progress' : 'get_task_result', { taskId: match[1] }), execution: { demo, modelName: demo ? 'scripted-fixture' : modelName } });
+      const match = /^\/api\/tasks\/([a-f0-9-]{36})(?:\/(progress|cancel|trace))?$/.exec(url.pathname);
+      if (req.method === 'GET' && match && match[2] !== 'cancel') {
+        if (match[2] === 'trace') {
+          const offset = Number(url.searchParams.get('offset') || 0), limit = Number(url.searchParams.get('limit') || 50);
+          if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) return send(400, { error: 'Invalid trace pagination' });
+          return send(200, await call('get_task_trace', { taskId: match[1], offset, limit }));
+        }
+        return send(200, { ...await call(match[2] === 'progress' ? 'get_task_progress' : 'get_task_result', { taskId: match[1] }), execution: { demo, remote, modelName: demo ? 'scripted-fixture' : remote ? 'Remote MCP server' : modelName } });
+      }
       if (req.method === 'POST') {
         if (req.headers['x-session-token'] !== token) return send(403, { error: 'Session token required; reload this page' });
         if (match?.[2] === 'cancel') return send(200, await call('cancel_task', { taskId: match[1] }));
         if (url.pathname === '/api/tasks') {
-          if (!configured) return send(503, { error: 'Configure MODEL_BASE_URL and MODEL_NAME in .env and restart, or run npm run dashboard:demo.' });
+          if (!configured) return send(503, { error: 'Configure MCP_SERVER_URL and restart, or run npm run dashboard:demo.' });
           if (!String(req.headers['content-type']).startsWith('application/json')) return send(415, { error: 'JSON body required' });
           let size = 0; const chunks = [];
           for await (const chunk of req) {
@@ -69,22 +108,27 @@ export async function createDashboard({ model, modelName, demo = false, store, t
           let input;
           try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(400, { error: 'Invalid JSON' }); }
           if (demo && (input.prompt !== demoInput.prompt || JSON.stringify(input.sources) !== JSON.stringify(demoInput.sources))) return send(400, { error: 'Demo mode only supports the supplied pilot scenario. Use a live model for your own task.' });
-          return send(202, await call('submit_task', input));
+          const submitted = await call('submit_task', input);
+          if (submitted.taskId) ownedTasks.add(submitted.taskId);
+          return send(202, submitted);
         }
       }
       return send(404, { error: 'Not found' });
-    } catch (error) { if (!res.headersSent) send(error.status || 500, { error: error.status ? error.message : 'Local server operation failed' }); }
+    } catch (error) { if (!res.headersSent) send(error.status || 500, { error: error.status ? error.message : remote ? 'Remote MCP server operation failed' : 'Local server operation failed' }); }
   });
   server.requestTimeout = 15000; server.headersTimeout = 10000;
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
-  } catch (error) { await client.close(); await mcp.close(); throw error; }
+  } catch (error) { await client.close().catch(() => {}); if (mcp) await mcp.close().catch(() => {}); throw error; }
   origin = publicOrigin || `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${server.address().port}`;
   return { origin, close: async () => {
-    const { tasks } = await call('list_tasks');
-    for (const task of tasks.filter(t => t.status === 'running')) await call('cancel_task', { taskId: task.taskId });
-    await mcp.drain();
-    await client.close(); await mcp.close();
+    try {
+      const { tasks } = await call('list_tasks');
+      for (const task of tasks.filter(t => t.status === 'running' && (!remote || ownedTasks.has(t.taskId)))) await call('cancel_task', { taskId: task.taskId });
+    } catch { /* the upstream may already be unavailable during shutdown */ }
+    if (remote) await transport?.terminateSession().catch(() => {});
+    else { await mcp.drain(); await mcp.close(); }
+    await client.close();
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
   } };
 }
@@ -92,26 +136,13 @@ export async function createDashboard({ model, modelName, demo = false, store, t
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const demo = process.argv.includes('--demo');
-    const provider = process.env.MODEL_PROVIDER || (process.env.MODEL_BASE_URL?.includes('11434') ? 'ollama' : 'compatible');
-    const model = !demo && process.env.MODEL_BASE_URL && process.env.MODEL_NAME
-      ? new ChatModel({
-        baseUrl: process.env.MODEL_BASE_URL,
-        model: process.env.MODEL_NAME,
-        apiKey: process.env.MODEL_API_KEY,
-        provider,
-        structuredOutput: provider === 'ollama',
-        strictStructuredOutput: provider === 'ollama',
-        timeoutMs: Number(process.env.MODEL_TIMEOUT_MS || (provider === 'ollama' ? 300000 : 30000)),
-        requestOptions: provider === 'ollama' ? { num_ctx: Number(process.env.OLLAMA_NUM_CTX || 8192) } : {},
-      }) : undefined;
-    const app = await createDashboard({ demo, model, modelName: process.env.MODEL_NAME,
+    const app = await createDashboard({ demo, mcpUrl: process.env.MCP_SERVER_URL,
       store: new JobStore(process.env.DASHBOARD_DATA_DIR || fileURLToPath(new URL(`../.data/dashboard-${demo ? 'demo' : 'live'}`, import.meta.url))),
-      tools: new ResearchTools({ allowedHosts: (process.env.RESEARCH_ALLOWED_HOSTS ?? '').split(',') }),
       port: Number(process.env.PORT || 4310),
       host: process.env.DASHBOARD_HOST || '127.0.0.1',
       publicOrigin: process.env.DASHBOARD_PUBLIC_ORIGIN,
     });
-    console.log(`Chain of Command: ${app.origin} (${demo ? 'offline demo' : model ? 'live model' : 'model not configured'})`);
+    console.log(`Chain of Command: ${app.origin} (${demo ? 'offline demo' : process.env.MCP_SERVER_URL ? 'remote MCP server' : 'MCP server not configured'})`);
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => { await app.close(); process.exit(0); });
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
